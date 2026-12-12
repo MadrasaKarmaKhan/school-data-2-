@@ -3,7 +3,7 @@ import { Search, Printer, RefreshCw, Award } from 'lucide-react';
 import { Result, ClassName, SchoolConfig, Student } from '../types';
 import html2canvas from 'html2canvas';
 import { jsPDF } from 'jspdf';
-import { getClassSubjects, getSchoolClasses, getSchoolSessions, matchClasses, formatSessionDisplay } from '../data';
+import { getClassSubjects, getSchoolClasses, getSchoolSessions, matchClasses, formatSessionDisplay, getActiveSubjectMark, calculateResultTotal } from '../data';
 import { removeBlackBackground } from '../lib/removeBlack';
 import confetti from 'canvas-confetti';
 
@@ -471,30 +471,9 @@ export default function ResultPortal({ results, config, students }: ResultPortal
     setShowCelebration(false);
   };
 
-  // Maps stored marks to the 10 standard subjects gracefully
+  // Maps stored marks to the active configured subjects gracefully
   const getSubjectMark = (res: Result, subject: string, index: number): number => {
-    const marksData = res.marks || {};
-    if (marksData[subject] !== undefined) {
-      return Number(marksData[subject]) || 0;
-    }
-    if (subject.toLowerCase() === "ginti" && marksData["Math"] !== undefined) {
-      return Number(marksData["Math"]) || 0;
-    }
-    const keys = Object.keys(marksData);
-    const values = Object.values(marksData);
-
-    // Substring search (e.g. "Quranic Tajweed" -> "Quran")
-    const matchKey = keys.find(k => k.toLowerCase().includes(subject.toLowerCase()) || subject.toLowerCase().includes(k.toLowerCase()));
-    if (matchKey !== undefined) {
-      return Number(marksData[matchKey]) || 0;
-    }
-
-    // Fallback to absolute index mapping
-    if (index < values.length) {
-      return Number(values[index]) || 0;
-    }
-
-    return 75; // Default pleasing starter mark if unconfigured
+    return getActiveSubjectMark(res.marks, subject, index);
   };
 
   const handleLaptopPrint = () => {
@@ -810,20 +789,31 @@ export default function ResultPortal({ results, config, students }: ResultPortal
     }, 150);
   };
 
-  // Determine current student's autocalculated rank relative to others
+  // Determine current student's autocalculated rank relative to others in the same class, session & exam
   const getAutocalculatedRank = (res: Result): string => {
     if (!res) return "-";
-    const filteredByClass = results.filter(r => matchClasses(r.className, res.className));
-    if (filteredByClass.length === 0) return "1";
+    const resExam = (res.examType || 'Annual').toLowerCase();
+    const resSession = normalizeSession(res.session || '');
+    const filteredByClass = results.filter(r =>
+      matchClasses(r.className, res.className) &&
+      (r.examType || 'Annual').toLowerCase() === resExam &&
+      normalizeSession(r.session || '') === resSession
+    );
+    const pool = filteredByClass.length > 0
+      ? filteredByClass
+      : results.filter(r => matchClasses(r.className, res.className));
+    if (pool.length === 0) return "1";
     
-    // Sort all by accumulated total
-    const sorted = [...filteredByClass].sort((a,b) => {
-      const totalA = Object.values(a.marks || {}).reduce((sum, v) => sum + (Number(v)||0), 0);
-      const totalB = Object.values(b.marks || {}).reduce((sum, v) => sum + (Number(v)||0), 0);
+    // Sort all by active configured subjects total
+    const sorted = [...pool].sort((a, b) => {
+      const subsA = getClassSubjects(a.className, a.marks, config?.classSubjects);
+      const subsB = getClassSubjects(b.className, b.marks, config?.classSubjects);
+      const totalA = calculateResultTotal(a.marks, subsA);
+      const totalB = calculateResultTotal(b.marks, subsB);
       return totalB - totalA;
     });
 
-    const rankIdx = sorted.findIndex(r => r.rollNo === res.rollNo);
+    const rankIdx = sorted.findIndex(r => String(r.rollNo).trim() === String(res.rollNo).trim());
     return rankIdx !== -1 ? String(rankIdx + 1) : "1";
   };
 
@@ -1517,7 +1507,7 @@ export default function ResultPortal({ results, config, students }: ResultPortal
                     </tr>
                   </thead>
                   <tbody>
-                    {getClassSubjects(foundResult.className, foundResult.marks).map((sub, idx) => {
+                    {getClassSubjects(foundResult.className, foundResult.marks, config?.classSubjects).map((sub, idx) => {
                       const mark = getSubjectMark(foundResult, sub, idx);
                       const color = SUBJECT_COLORS[idx % SUBJECT_COLORS.length];
 
@@ -1535,9 +1525,9 @@ export default function ResultPortal({ results, config, students }: ResultPortal
                     {/* Autocalculated Row Total */}
                     <tr style={{ background: '#f9fff9' }}>
                       <th colSpan={2} style={{ border: '1.5px solid #1e5631', padding: '6px', textAlign: 'center', fontSize: '17px', fontStyle: 'italic', color: '#000000', fontWeight: 900, verticalAlign: 'middle' }}>Total</th>
-                      <th style={{ border: '1.5px solid #1e5631', padding: '6px', textAlign: 'center', fontSize: '17px', color: '#000000', fontWeight: 900, verticalAlign: 'middle' }}>{getClassSubjects(foundResult.className, foundResult.marks).length * 100}</th>
+                      <th style={{ border: '1.5px solid #1e5631', padding: '6px', textAlign: 'center', fontSize: '17px', color: '#000000', fontWeight: 900, verticalAlign: 'middle' }}>{getClassSubjects(foundResult.className, foundResult.marks, config?.classSubjects).length * 100}</th>
                       <th id="total" style={{ border: '1.5px solid #1e5631', padding: '6px', textAlign: 'center', fontSize: '17px', fontWeight: 900, color: '#000000', verticalAlign: 'middle' }}>
-                        {getClassSubjects(foundResult.className, foundResult.marks).reduce((sum, sub, i) => sum + getSubjectMark(foundResult, sub, i), 0)}
+                        {getClassSubjects(foundResult.className, foundResult.marks, config?.classSubjects).reduce((sum, sub, i) => sum + getSubjectMark(foundResult, sub, i), 0)}
                       </th>
                     </tr>
                     
@@ -1545,8 +1535,8 @@ export default function ResultPortal({ results, config, students }: ResultPortal
                     <tr style={{ background: '#f9fff9' }}>
                       <th colSpan={2} style={{ border: '1.5px solid #1e5631', padding: '6px', textAlign: 'center', fontSize: '17px', fontStyle: 'italic', color: '#000000', fontWeight: 900, verticalAlign: 'middle' }}>Percentage</th>
                       <th colSpan={2} id="percent" style={{ border: '1.5px solid #1e5631', padding: '6px', textAlign: 'center', fontSize: '17px', fontWeight: 900, color: '#000000', verticalAlign: 'middle' }}>
-                        {getClassSubjects(foundResult.className, foundResult.marks).length > 0 ? (
-                          (getClassSubjects(foundResult.className, foundResult.marks).reduce((sum, sub, i) => sum + getSubjectMark(foundResult, sub, i), 0) / getClassSubjects(foundResult.className, foundResult.marks).length).toFixed(2)
+                        {getClassSubjects(foundResult.className, foundResult.marks, config?.classSubjects).length > 0 ? (
+                          (getClassSubjects(foundResult.className, foundResult.marks, config?.classSubjects).reduce((sum, sub, i) => sum + getSubjectMark(foundResult, sub, i), 0) / getClassSubjects(foundResult.className, foundResult.marks, config?.classSubjects).length).toFixed(2)
                         ) : '0.00'}%
                       </th>
                     </tr>
@@ -1627,44 +1617,41 @@ export default function ResultPortal({ results, config, students }: ResultPortal
                   <span>RESULT:</span>
                   
                    {/* PASS✓ Label Block */}
-                  <span 
-                    className={`status-label ${
-                      (getClassSubjects(foundResult.className, foundResult.marks).length > 0 &&
-                       (getClassSubjects(foundResult.className, foundResult.marks).reduce((sum, sub, i) => sum + getSubjectMark(foundResult, sub, i), 0) / getClassSubjects(foundResult.className, foundResult.marks).length) >= 23) 
-                        ? 'opacity-100 bg-white font-black' 
-                        : 'opacity-25 line-through font-normal'
-                    }`}
-                    style={{
-                      padding: '2px 20px',
-                      borderRadius: '5px',
-                      border: (getClassSubjects(foundResult.className, foundResult.marks).length > 0 &&
-                              (getClassSubjects(foundResult.className, foundResult.marks).reduce((sum, sub, i) => sum + getSubjectMark(foundResult, sub, i), 0) / getClassSubjects(foundResult.className, foundResult.marks).length) >= 23) ? '2.5px solid #1b5e20' : '1px solid currentColor',
-                      color: (getClassSubjects(foundResult.className, foundResult.marks).length > 0 &&
-                              (getClassSubjects(foundResult.className, foundResult.marks).reduce((sum, sub, i) => sum + getSubjectMark(foundResult, sub, i), 0) / getClassSubjects(foundResult.className, foundResult.marks).length) >= 23) ? '#1b5e20' : '#888'
-                    }}
-                  >
-                    PASS ✓
-                  </span>
+                  {(() => {
+                    const activeSubs = getClassSubjects(foundResult.className, foundResult.marks, config?.classSubjects);
+                    const pct = activeSubs.length > 0
+                      ? activeSubs.reduce((sum, sub, i) => sum + getSubjectMark(foundResult, sub, i), 0) / activeSubs.length
+                      : 0;
+                    const isPass = activeSubs.length > 0 && pct >= 23;
+                    return (
+                      <>
+                        <span 
+                          className={`status-label ${isPass ? 'opacity-100 bg-white font-black' : 'opacity-25 line-through font-normal'}`}
+                          style={{
+                            padding: '2px 20px',
+                            borderRadius: '5px',
+                            border: isPass ? '2.5px solid #1b5e20' : '1px solid currentColor',
+                            color: isPass ? '#1b5e20' : '#888'
+                          }}
+                        >
+                          PASS ✓
+                        </span>
 
-                  {/* FAIL✗ Label Block */}
-                  <span 
-                    className={`status-label ${
-                      (getClassSubjects(foundResult.className, foundResult.marks).length === 0 ||
-                       (getClassSubjects(foundResult.className, foundResult.marks).reduce((sum, sub, i) => sum + getSubjectMark(foundResult, sub, i), 0) / getClassSubjects(foundResult.className, foundResult.marks).length) < 23) 
-                        ? 'opacity-100 bg-white font-black' 
-                        : 'opacity-25 line-through font-normal'
-                    }`}
-                    style={{
-                      padding: '2px 20px',
-                      borderRadius: '5px',
-                      border: (getClassSubjects(foundResult.className, foundResult.marks).length === 0 ||
-                              (getClassSubjects(foundResult.className, foundResult.marks).reduce((sum, sub, i) => sum + getSubjectMark(foundResult, sub, i), 0) / getClassSubjects(foundResult.className, foundResult.marks).length) < 23) ? '2.5px solid #d32f2f' : '1px solid currentColor',
-                      color: (getClassSubjects(foundResult.className, foundResult.marks).length === 0 ||
-                              (getClassSubjects(foundResult.className, foundResult.marks).reduce((sum, sub, i) => sum + getSubjectMark(foundResult, sub, i), 0) / getClassSubjects(foundResult.className, foundResult.marks).length) < 23) ? '#d32f2f' : '#888'
-                    }}
-                  >
-                    FAIL ✗
-                  </span>
+                        {/* FAIL✗ Label Block */}
+                        <span 
+                          className={`status-label ${!isPass ? 'opacity-100 bg-white font-black' : 'opacity-25 line-through font-normal'}`}
+                          style={{
+                            padding: '2px 20px',
+                            borderRadius: '5px',
+                            border: !isPass ? '2.5px solid #d32f2f' : '1px solid currentColor',
+                            color: !isPass ? '#d32f2f' : '#888'
+                          }}
+                        >
+                          FAIL ✗
+                        </span>
+                      </>
+                    );
+                  })()}
                 </div>
 
                 {/* Footer Signatures Area */}

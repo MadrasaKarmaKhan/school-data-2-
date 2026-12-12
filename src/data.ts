@@ -442,6 +442,43 @@ export const DEFAULT_CLASS_SUBJECTS: Record<string, string[]> = {
   "ARBI": [...ORIGINAL_10_SUBJECTS]
 };
 
+export const canonicalizeSubjectClassKey = (className: string): string => {
+  const norm = String(className || '').trim();
+  const upper = norm.toUpperCase();
+  if (upper === "LKG" || upper === "L.K.G" || upper === "L K G" || upper === "L. K. G.") {
+    return "L.K.G";
+  }
+  if (upper === "UKG" || upper === "U.K.G" || upper === "U K G" || upper === "U. K. G.") {
+    return "U.K.G";
+  }
+  return upper || norm;
+};
+
+export const readStoredClassSubjects = (): Record<string, string[]> => {
+  if (typeof window === 'undefined') return {};
+  try {
+    const stored = window.localStorage.getItem("madarsa_class_subjects");
+    if (stored) {
+      const parsed = JSON.parse(stored);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed;
+      }
+    }
+  } catch (e) {
+    console.error("Error reading madarsa_class_subjects:", e);
+  }
+  return {};
+};
+
+export const writeStoredClassSubjects = (subjectsMap: Record<string, string[]>): void => {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem("madarsa_class_subjects", JSON.stringify(subjectsMap));
+  } catch (e) {
+    console.error("Error writing madarsa_class_subjects:", e);
+  }
+};
+
 export const syncDefaultSubjects = () => {
   if (typeof window === 'undefined') return;
   try {
@@ -449,18 +486,22 @@ export const syncDefaultSubjects = () => {
     let parsed: Record<string, string[]> = stored ? JSON.parse(stored) : {};
     let changed = false;
 
-    // Check L.K.G - ensure "Ginti" is present instead of "Math"
+    // Only initialize L.K.G if missing or still has the unedited legacy 10-subject list.
+    // Never overwrite when the user has intentionally reduced or customized L.K.G subjects!
     const lkgSubs = parsed["L.K.G"] || parsed["LKG"] || parsed["L K G"];
-    if (!lkgSubs || (Array.isArray(lkgSubs) && (lkgSubs.length === 10 || lkgSubs.includes("Science") || lkgSubs.includes("Math") || !lkgSubs.includes("Ginti")))) {
+    const isLegacy10Lkg = Array.isArray(lkgSubs) && lkgSubs.length === 10 && lkgSubs.includes("Science") && lkgSubs.includes("Social Science");
+    if (!lkgSubs || isLegacy10Lkg) {
       parsed["L.K.G"] = [...DEFAULT_LKG_SUBJECTS];
       parsed["LKG"] = [...DEFAULT_LKG_SUBJECTS];
       parsed["L K G"] = [...DEFAULT_LKG_SUBJECTS];
       changed = true;
     }
 
-    // Check U.K.G - ensure 8 subjects with Math
+    // Only initialize U.K.G if missing or still has the unedited legacy 10-subject list.
+    // Never overwrite when the user has intentionally reduced or customized U.K.G subjects!
     const ukgSubs = parsed["U.K.G"] || parsed["UKG"] || parsed["U K G"];
-    if (!ukgSubs || (Array.isArray(ukgSubs) && (ukgSubs.length === 10 || lkgSubs?.includes("Science") || !ukgSubs.includes("Abr-E-Rehmat")))) {
+    const isLegacy10Ukg = Array.isArray(ukgSubs) && ukgSubs.length === 10 && ukgSubs.includes("Science") && ukgSubs.includes("Social Science");
+    if (!ukgSubs || isLegacy10Ukg) {
       parsed["U.K.G"] = [...DEFAULT_UKG_SUBJECTS];
       parsed["UKG"] = [...DEFAULT_UKG_SUBJECTS];
       parsed["U K G"] = [...DEFAULT_UKG_SUBJECTS];
@@ -480,57 +521,114 @@ if (typeof window !== 'undefined') {
   syncDefaultSubjects();
 }
 
-export const getClassSubjects = (className: string, marks?: any): string[] => {
+const lookupConfiguredSubjects = (
+  map: Record<string, string[]> | undefined,
+  className: string,
+  canonicalClass: string
+): string[] | null => {
+  if (!map || typeof map !== 'object') return null;
   const norm = String(className || '').trim();
-  const upper = norm.toUpperCase();
-  let canonicalClass = norm;
-  if (upper === "LKG" || upper === "L.K.G" || upper === "L K G" || upper === "L. K. G.") {
-    canonicalClass = "L.K.G";
-  } else if (upper === "UKG" || upper === "U.K.G" || upper === "U K G" || upper === "U. K. G.") {
-    canonicalClass = "U.K.G";
+  const candidates = [canonicalClass, norm, className, norm.toUpperCase()];
+
+  for (const key of candidates) {
+    if (key && Array.isArray(map[key])) {
+      return map[key];
+    }
   }
 
+  // Case-insensitive match against keys in the map
+  const targetUpper = canonicalClass.toUpperCase();
+  for (const [k, v] of Object.entries(map)) {
+    if (canonicalizeSubjectClassKey(k) === targetUpper && Array.isArray(v)) {
+      return v;
+    }
+  }
+
+  // If a section like "1ST A" or "2ND B" has no custom entry, inherit from base class ("1ST" or "2ND") if customized
+  const sectionMatch = targetUpper.match(/^(\d+(?:ST|ND|RD|TH))\s+[A-Z]$/);
+  if (sectionMatch) {
+    const baseClass = sectionMatch[1];
+    if (Array.isArray(map[baseClass])) {
+      return map[baseClass];
+    }
+  }
+
+  return null;
+};
+
+export const getClassSubjects = (
+  className: string,
+  marks?: any,
+  configSubjects?: Record<string, string[]>
+): string[] => {
+  const norm = String(className || '').trim();
+  const canonicalClass = canonicalizeSubjectClassKey(norm);
+
+  // 1. Highest priority: Explicitly configured class subjects (from synced schoolConfig or localStorage).
+  // This ensures that when the principal removes/reduces subjects for UKG to 2nd (or any class),
+  // ALL marksheets, Result Portal cards, totals, and ranks immediately reflect the updated subjects!
+  const storedMap = readStoredClassSubjects();
+  const fromLocal = lookupConfiguredSubjects(storedMap, className, canonicalClass);
+  const fromConfig = lookupConfiguredSubjects(configSubjects, className, canonicalClass);
+
+  // Prefer local if present (it stays synced with schoolConfig), otherwise config
+  const configured = fromLocal ?? fromConfig;
+  if (configured !== null) {
+    return configured;
+  }
+
+  // 2. Fallback: If class has no custom subjects configured, inspect saved marks keys
   if (marks && !Array.isArray(marks) && typeof marks === 'object') {
     const keys = Object.keys(marks);
     if (keys.length > 0) {
-      // If legacy 10 subjects mark object or Math for LKG, use the new defaults
-      if (canonicalClass === "L.K.G" && (keys.length === 10 || keys.includes("Science") || keys.includes("Math") || !keys.includes("Ginti"))) {
-        return DEFAULT_LKG_SUBJECTS;
+      if (canonicalClass === "L.K.G" && keys.length === 10 && keys.includes("Science") && keys.includes("Social Science")) {
+        return [...DEFAULT_LKG_SUBJECTS];
       }
-      if (canonicalClass === "U.K.G" && (keys.length === 10 || keys.includes("Science") || !keys.includes("Abr-E-Rehmat"))) {
-        return DEFAULT_UKG_SUBJECTS;
+      if (canonicalClass === "U.K.G" && keys.length === 10 && keys.includes("Science") && keys.includes("Social Science")) {
+        return [...DEFAULT_UKG_SUBJECTS];
       }
       return keys;
     }
   }
 
-  if (typeof window === 'undefined') {
-    return DEFAULT_CLASS_SUBJECTS[canonicalClass] || DEFAULT_CLASS_SUBJECTS[className] || ORIGINAL_10_SUBJECTS;
-  }
-
-  try {
-    const stored = window.localStorage.getItem("madarsa_class_subjects");
-    if (stored) {
-      const parsed = JSON.parse(stored);
-      if (parsed) {
-        const subs = parsed[canonicalClass] || parsed[className] || parsed[norm];
-        if (Array.isArray(subs) && subs.length > 0) {
-          // If stored value has old list or has Math in LKG, upgrade to the user's specific subjects
-          if (canonicalClass === "L.K.G" && (subs.length === 10 || subs.includes("Science") || subs.includes("Math") || !subs.includes("Ginti"))) {
-            return [...DEFAULT_LKG_SUBJECTS];
-          }
-          if (canonicalClass === "U.K.G" && (subs.length === 10 || subs.includes("Science") || !subs.includes("Abr-E-Rehmat"))) {
-            return [...DEFAULT_UKG_SUBJECTS];
-          }
-          return subs;
-        }
-      }
-    }
-  } catch (e) {
-    console.error("Error reading madarsa_class_subjects:", e);
-  }
-
+  // 3. Final fallback: Built-in defaults
   return DEFAULT_CLASS_SUBJECTS[canonicalClass] || DEFAULT_CLASS_SUBJECTS[className] || ORIGINAL_10_SUBJECTS;
+};
+
+export const getActiveSubjectMark = (marks: Record<string, any> | undefined, subject: string, index: number): number => {
+  const marksData = marks || {};
+  if (marksData[subject] !== undefined && marksData[subject] !== "") {
+    return Number(marksData[subject]) || 0;
+  }
+  const subLower = subject.trim().toLowerCase();
+  if (subLower === "ginti" && marksData["Math"] !== undefined) {
+    return Number(marksData["Math"]) || 0;
+  }
+  const keys = Object.keys(marksData);
+  // Exact trimmed case-insensitive match first (handles "Abr-e-Rahmat" vs "Abr-E-Rehmat")
+  const exactKey = keys.find(k => k.trim().toLowerCase() === subLower);
+  if (exactKey !== undefined) {
+    return Number(marksData[exactKey]) || 0;
+  }
+  // Fuzzy substring match (e.g. "Quranic Tajweed" -> "Quran", "Abr-e-Rahmat" -> "Abr-E-Rehmat")
+  const fuzzyKey = keys.find(k => {
+    const kl = k.trim().toLowerCase();
+    if (subLower.includes('abr') && kl.includes('abr')) return true;
+    return kl.includes(subLower) || subLower.includes(kl);
+  });
+  if (fuzzyKey !== undefined) {
+    return Number(marksData[fuzzyKey]) || 0;
+  }
+  // Fallback to positional value only if index exists
+  const values = Object.values(marksData);
+  if (index < values.length && values[index] !== undefined) {
+    return Number(values[index]) || 0;
+  }
+  return 0;
+};
+
+export const calculateResultTotal = (marks: Record<string, any> | undefined, subjects: string[]): number => {
+  return subjects.reduce((sum, sub, idx) => sum + getActiveSubjectMark(marks, sub, idx), 0);
 };
 
 export const matchClasses = (c1: string | undefined, c2: string | undefined): boolean => {
@@ -538,6 +636,10 @@ export const matchClasses = (c1: string | undefined, c2: string | undefined): bo
   const norm1 = String(c1).trim().toUpperCase();
   const norm2 = String(c2).trim().toUpperCase();
   if (norm1 === norm2) return true;
+
+  const compact1 = norm1.replace(/\./g, '').replace(/\s+/g, ' ');
+  const compact2 = norm2.replace(/\./g, '').replace(/\s+/g, ' ');
+  if (compact1 === compact2) return true;
   
   const idadiyaVariants = ["EDADIA", "IDADIA", "IDADYAH", "EDADYAH", "IDAADIYA", "IDADIYA", "I'DADIYAH", "I'DADIYA"];
   if (idadiyaVariants.includes(norm1) && idadiyaVariants.includes(norm2)) return true;

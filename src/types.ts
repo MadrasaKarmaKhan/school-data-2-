@@ -107,6 +107,7 @@ export interface SchoolConfig {
   whatsappNumber: string;
   sessions?: string[];
   classes?: string[];
+  classSubjects?: Record<string, string[]>;
 
   // Hero backgrounds
   heroBg1?: string;

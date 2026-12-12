@@ -7,7 +7,18 @@ import {
 import { Student, Result, Teacher, AdmissionApplication, GalleryItem, NewsItem, SchoolConfig, ClassName } from '../types';
 import { resizeImage, compressBase64Image } from '../lib/imageUtils';
 import { removeBlackBackground } from '../lib/removeBlack';
-import { getClassSubjects, DEFAULT_CLASS_SUBJECTS, getSchoolClasses, getSchoolSessions, formatSessionDisplay } from '../data';
+import {
+  getClassSubjects,
+  DEFAULT_CLASS_SUBJECTS,
+  getSchoolClasses,
+  getSchoolSessions,
+  formatSessionDisplay,
+  canonicalizeSubjectClassKey,
+  readStoredClassSubjects,
+  writeStoredClassSubjects,
+  calculateResultTotal,
+  getActiveSubjectMark
+} from '../data';
 import { collection, onSnapshot, doc, setDoc, deleteDoc } from 'firebase/firestore';
 import { db } from '../lib/firebase';
 import { DAILY_DUAS } from '../data/duas';
@@ -453,6 +464,159 @@ export default function PrincipalDashboard({
     });
   }, [adminSclass, subjectConfigChangeCounter]);
 
+  const [isSyncingClassResults, setIsSyncingClassResults] = useState(false);
+
+  const saveClassSubjectsConfig = (
+    targetClass: string,
+    updatedSubjects: string[] | null,
+    recalculateSavedResults: boolean = true
+  ) => {
+    const canonical = canonicalizeSubjectClassKey(targetClass);
+    const parsed: Record<string, string[]> = {
+      ...(schoolConfig.classSubjects || {}),
+      ...readStoredClassSubjects()
+    };
+
+    if (updatedSubjects === null) {
+      delete parsed[targetClass];
+      delete parsed[canonical];
+      if (canonical === "U.K.G") {
+        delete parsed["U.K.G"];
+        delete parsed["UKG"];
+        delete parsed["U K G"];
+      } else if (canonical === "L.K.G") {
+        delete parsed["L.K.G"];
+        delete parsed["LKG"];
+        delete parsed["L K G"];
+      }
+    } else {
+      parsed[canonical] = updatedSubjects;
+      parsed[targetClass] = updatedSubjects;
+      if (canonical === "U.K.G") {
+        parsed["U.K.G"] = updatedSubjects;
+        parsed["UKG"] = updatedSubjects;
+        parsed["U K G"] = updatedSubjects;
+      } else if (canonical === "L.K.G") {
+        parsed["L.K.G"] = updatedSubjects;
+        parsed["LKG"] = updatedSubjects;
+        parsed["L K G"] = updatedSubjects;
+      }
+    }
+
+    writeStoredClassSubjects(parsed);
+
+    const nowTs = Date.now().toString();
+    const updatedConfig: SchoolConfig = {
+      ...schoolConfig,
+      classSubjects: parsed
+    };
+    setSchoolConfig(updatedConfig);
+    localStorage.setItem('nu_config', JSON.stringify(updatedConfig));
+    localStorage.setItem('nu_config_lastModified', nowTs);
+    if (isLoggedIn) {
+      syncToFirebase('schoolData', 'config', updatedConfig);
+    }
+
+    if (recalculateSavedResults && updatedSubjects !== null) {
+      setResults(prev => {
+        let changed = false;
+        const nextResults = prev.map(r => {
+          if (canonicalizeSubjectClassKey(r.className) !== canonical) {
+            return r;
+          }
+          changed = true;
+          const totalObtained = calculateResultTotal(r.marks, updatedSubjects);
+          const numSubs = updatedSubjects.length;
+          const percentage = numSubs > 0 ? totalObtained / numSubs : 0;
+          return {
+            ...r,
+            totalMarks: numSubs * 100,
+            percentage,
+            isPassed: percentage >= 23
+          };
+        });
+        if (changed) {
+          localStorage.setItem("madarsa_records", JSON.stringify(nextResults));
+          localStorage.setItem("nu_results", JSON.stringify(nextResults));
+          localStorage.setItem("nu_results_lastModified", nowTs);
+          if (isLoggedIn) {
+            syncToFirebase('schoolData', 'results', nextResults);
+          }
+        }
+        return changed ? nextResults : prev;
+      });
+    }
+
+    setSubjectConfigChangeCounter(prev => prev + 1);
+  };
+
+  const syncClassSubjectsToSavedResults = async (targetClass: string) => {
+    const canonical = canonicalizeSubjectClassKey(targetClass);
+    const activeSubjects = getClassSubjects(targetClass, undefined, schoolConfig.classSubjects);
+    const matchingCount = results.filter(r => canonicalizeSubjectClassKey(r.className) === canonical).length;
+
+    if (matchingCount === 0) {
+      saveClassSubjectsConfig(targetClass, activeSubjects, false);
+      alert(`✓ ${targetClass} के ${activeSubjects.length} विषय सेव व सिंक हो गए हैं!`);
+      return;
+    }
+
+    setIsSyncingClassResults(true);
+    try {
+      const nowTs = Date.now().toString();
+      const updatedMatchingRecords: Result[] = [];
+      const nextResults = results.map(r => {
+        if (canonicalizeSubjectClassKey(r.className) !== canonical) {
+          return r;
+        }
+        const cleanedMarks: Record<string, number> = {};
+        activeSubjects.forEach((sub, idx) => {
+          cleanedMarks[sub] = getActiveSubjectMark(r.marks, sub, idx);
+        });
+        const totalObtained = Object.values(cleanedMarks).reduce((sum, v) => sum + (Number(v) || 0), 0);
+        const numSubs = activeSubjects.length;
+        const percentage = numSubs > 0 ? totalObtained / numSubs : 0;
+        const updatedRec: Result = {
+          ...r,
+          marks: cleanedMarks,
+          totalMarks: numSubs * 100,
+          percentage,
+          isPassed: percentage >= 23
+        };
+        updatedMatchingRecords.push(updatedRec);
+        return updatedRec;
+      });
+
+      setResults(nextResults);
+      localStorage.setItem("madarsa_records", JSON.stringify(nextResults));
+      localStorage.setItem("nu_results", JSON.stringify(nextResults));
+      localStorage.setItem("nu_results_lastModified", nowTs);
+      if (isLoggedIn) {
+        syncToFirebase('schoolData', 'results', nextResults);
+      }
+
+      // Also persist current classSubjects into schoolConfig
+      saveClassSubjectsConfig(targetClass, activeSubjects, false);
+
+      // Sync updated records to Google Sheets / Excel via server proxy
+      for (const rec of updatedMatchingRecords) {
+        try {
+          await fetch('/api/sync-to-sheet', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(rec)
+          });
+        } catch (err) {
+          console.warn("Sheet sync warning for record:", rec.rollNo, err);
+        }
+      }
+
+      alert(`✓ ${targetClass} के सभी ${updatedMatchingRecords.length} बच्चों के रिजल्ट्स अब ${activeSubjects.length} विषयों के अनुसार अपडेट और एक्सेल शीट में सिंक हो गए हैं!`);
+    } finally {
+      setIsSyncingClassResults(false);
+    }
+  };
+
   const [customClasses, setCustomClasses] = useState<string[]>(() => {
     return schoolConfig.classes && schoolConfig.classes.length > 0
       ? schoolConfig.classes
@@ -583,19 +747,16 @@ export default function PrincipalDashboard({
     setSchoolConfig(prev => ({ ...prev, classes: updatedClasses }));
     localStorage.setItem("school_classes_list", JSON.stringify(updatedClasses));
 
-    // 2. Update the subjects mapping in local storage
-    const storedSubs = localStorage.getItem("madarsa_class_subjects");
-    let parsedSubs: Record<string, string[]> = {};
-    if (storedSubs) {
-      try { parsedSubs = JSON.parse(storedSubs); } catch (e) { console.error(e); }
-    }
+    // 2. Update the subjects mapping in local storage & synced schoolConfig
+    const parsedSubs: Record<string, string[]> = { ...(schoolConfig.classSubjects || {}), ...readStoredClassSubjects() };
     if (parsedSubs[oldName]) {
       parsedSubs[normalizedNewName] = parsedSubs[oldName];
       delete parsedSubs[oldName];
     } else {
       parsedSubs[normalizedNewName] = [...(DEFAULT_CLASS_SUBJECTS[oldName] || DEFAULT_CLASS_SUBJECTS['EDADIA'] || [])];
     }
-    localStorage.setItem("madarsa_class_subjects", JSON.stringify(parsedSubs));
+    writeStoredClassSubjects(parsedSubs);
+    setSchoolConfig(prev => ({ ...prev, classes: updatedClasses, classSubjects: parsedSubs }));
 
     // 3. Update all students' className
     setStudents(prev => prev.map(stud => {
@@ -643,13 +804,10 @@ export default function PrincipalDashboard({
     localStorage.setItem("school_classes_list", JSON.stringify(updatedClasses));
 
     // 2. Update subjects mapping 
-    const storedSubs = localStorage.getItem("madarsa_class_subjects");
-    let parsedSubs: Record<string, string[]> = {};
-    if (storedSubs) {
-      try { parsedSubs = JSON.parse(storedSubs); } catch (e) { console.error(e); }
-    }
+    const parsedSubs: Record<string, string[]> = { ...(schoolConfig.classSubjects || {}), ...readStoredClassSubjects() };
     delete parsedSubs[className];
-    localStorage.setItem("madarsa_class_subjects", JSON.stringify(parsedSubs));
+    writeStoredClassSubjects(parsedSubs);
+    setSchoolConfig(prev => ({ ...prev, classes: updatedClasses, classSubjects: parsedSubs }));
 
     // 3. Handle orphaned records by moving them to a fallback class
     const fallbackClass = updatedClasses[0] || 'EDADIA';
@@ -700,13 +858,10 @@ export default function PrincipalDashboard({
     localStorage.setItem("school_classes_list", JSON.stringify(updatedClasses));
 
     // 2. Setup subjects mapping
-    const storedSubs = localStorage.getItem("madarsa_class_subjects");
-    let parsedSubs: Record<string, string[]> = {};
-    if (storedSubs) {
-      try { parsedSubs = JSON.parse(storedSubs); } catch (e) { console.error(e); }
-    }
+    const parsedSubs: Record<string, string[]> = { ...(schoolConfig.classSubjects || {}), ...readStoredClassSubjects() };
     parsedSubs[normalized] = ["Quran", "Hifz", "Deeniyat", "Urdu", "English", "Hindi", "Science", "Social Science", "Math", "Dua & Kalma"];
-    localStorage.setItem("madarsa_class_subjects", JSON.stringify(parsedSubs));
+    writeStoredClassSubjects(parsedSubs);
+    setSchoolConfig(prev => ({ ...prev, classes: updatedClasses, classSubjects: parsedSubs }));
 
     setAddClassInput("");
     setSelectedConfigClass(normalized as any);
@@ -970,20 +1125,9 @@ export default function PrincipalDashboard({
 
       // Always load the student's saved marks for their subjects
       const newMarks: { [sub: string]: number } = {};
-      const subjects = getClassSubjects(normClass);
+      const subjects = getClassSubjects(normClass, undefined, schoolConfig.classSubjects);
       subjects.forEach((sub, i) => {
-        let val = 75;
-        if (existingResult.marks && existingResult.marks[sub] !== undefined) {
-          val = Number(existingResult.marks[sub]);
-        } else if (sub.toLowerCase() === "ginti" && existingResult.marks && existingResult.marks["Math"] !== undefined) {
-          val = Number(existingResult.marks["Math"]);
-        } else if (existingResult.marks) {
-          const keys = Object.keys(existingResult.marks);
-          const values = Object.values(existingResult.marks);
-          const keyMatch = keys.find(k => k.trim().toLowerCase() === sub.trim().toLowerCase());
-          if (keyMatch !== undefined) val = Number(existingResult.marks[keyMatch]);
-          else if (i < values.length) val = Number(values[i]);
-        }
+        const val = getActiveSubjectMark(existingResult.marks, sub, i);
         newMarks[sub] = isNaN(val) ? 0 : val;
       });
       setAdminMarks(newMarks);
@@ -996,7 +1140,7 @@ export default function PrincipalDashboard({
       if (existingStudent.address) setAdminAddress(existingStudent.address);
       if (existingStudent.photoUrl) setAdminPhoto(existingStudent.photoUrl);
       
-      const subjects = getClassSubjects(normClass);
+      const subjects = getClassSubjects(normClass, undefined, schoolConfig.classSubjects);
       // Only initialize to 75 if adminMarks is empty; never overwrite marks already being entered
       setAdminMarks(prev => {
         const hasExisting = Object.keys(prev).length > 0;
@@ -1026,7 +1170,7 @@ export default function PrincipalDashboard({
       setAdminPhoto("");
       
       const resetMarks: { [subject: string]: number } = {};
-      getClassSubjects(adminSclass).forEach(sub => {
+      getClassSubjects(adminSclass, undefined, schoolConfig.classSubjects).forEach(sub => {
         resetMarks[sub] = 90;
       });
       setAdminMarks(resetMarks);
@@ -1039,7 +1183,7 @@ export default function PrincipalDashboard({
       return;
     }
 
-    const subsList = getClassSubjects(adminSclass);
+    const subsList = getClassSubjects(adminSclass, undefined, schoolConfig.classSubjects);
     const numSubs = subsList.length;
     const totalObtained = getAdminTotalMarks();
     const percentage = numSubs > 0 ? (totalObtained / numSubs) : 0;
@@ -1100,10 +1244,10 @@ export default function PrincipalDashboard({
     });
     updatedResults.push(newResultRecord);
 
-    // Sort by total obtained score descending to determine ranks
+    // Sort by total obtained score across active subjects descending to determine ranks
     updatedResults.sort((a,b) => {
-      const totalA = Object.values(a.marks || {}).reduce((sum, v) => sum + (Number(v)||0), 0);
-      const totalB = Object.values(b.marks || {}).reduce((sum, v) => sum + (Number(v)||0), 0);
+      const totalA = calculateResultTotal(a.marks, getClassSubjects(a.className, a.marks, schoolConfig.classSubjects));
+      const totalB = calculateResultTotal(b.marks, getClassSubjects(b.className, b.marks, schoolConfig.classSubjects));
       return totalB - totalA;
     });
 
@@ -1397,7 +1541,7 @@ export default function PrincipalDashboard({
       return;
     }
     const excelData = targetResults.map((r, index) => {
-      const subs = getClassSubjects(r.className);
+      const subs = getClassSubjects(r.className, r.marks, schoolConfig.classSubjects);
       const row: any = {
         "Roll No": r.rollNo,
         "Student Name": r.studentName,
@@ -1409,8 +1553,8 @@ export default function PrincipalDashboard({
       };
       
       let tot = 0;
-      subs.forEach(s => {
-        const val = (r.marks && r.marks[s] !== undefined) ? Number(r.marks[s]) : 75;
+      subs.forEach((s, idx) => {
+        const val = getActiveSubjectMark(r.marks, s, idx);
         row[s] = val;
         tot += val;
       });
@@ -3144,16 +3288,9 @@ export default function PrincipalDashboard({
                                 onChange={(e) => {
                                   const newName = e.target.value;
                                   if (!newName) return;
-                                  const currentSubs = getClassSubjects(adminSclass);
+                                  const currentSubs = getClassSubjects(adminSclass, undefined, schoolConfig.classSubjects);
                                   const updated = currentSubs.map(s => s === sub ? newName : s);
-                                  
-                                  const stored = localStorage.getItem("madarsa_class_subjects");
-                                  let parsed: Record<string, string[]> = {};
-                                  if (stored) {
-                                    try { parsed = JSON.parse(stored); } catch (err) { console.error(err); }
-                                  }
-                                  parsed[adminSclass] = updated;
-                                  localStorage.setItem("madarsa_class_subjects", JSON.stringify(parsed));
+                                  saveClassSubjectsConfig(adminSclass, updated, false);
                                   
                                   // Update the mapping to keep the same key for the new name!
                                   setSubjectKeysMap(prev => {
@@ -3175,24 +3312,15 @@ export default function PrincipalDashboard({
                                     }
                                     return next;
                                   });
-                                  
-                                  setSubjectConfigChangeCounter(prev => prev + 1);
                                 }}
                                 onKeyDown={(e) => {
                                   // If key is Backspace or Delete on an empty string field, instantly delete this row
                                   if ((e.key === "Backspace" || e.key === "Delete") && !sub.trim()) {
                                     e.preventDefault();
                                     
-                                    const currentSubs = getClassSubjects(adminSclass);
+                                    const currentSubs = getClassSubjects(adminSclass, undefined, schoolConfig.classSubjects);
                                     const updated = currentSubs.filter(s => s !== sub);
-                                    
-                                    const stored = localStorage.getItem("madarsa_class_subjects");
-                                    let parsed: Record<string, string[]> = {};
-                                    if (stored) {
-                                      try { parsed = JSON.parse(stored); } catch (err) { console.error(err); }
-                                    }
-                                    parsed[adminSclass] = updated;
-                                    localStorage.setItem("madarsa_class_subjects", JSON.stringify(parsed));
+                                    saveClassSubjectsConfig(adminSclass, updated, true);
                                     
                                     setSubjectKeysMap(prev => {
                                       const next = { ...prev };
@@ -3205,8 +3333,6 @@ export default function PrincipalDashboard({
                                       delete next[sub];
                                       return next;
                                     });
-                                    
-                                    setSubjectConfigChangeCounter(prev => prev + 1);
                                   }
                                 }}
                                 placeholder="Subject Name"
@@ -3265,17 +3391,10 @@ export default function PrincipalDashboard({
                                 type="button"
                                 title="Delete subject"
                                 onClick={() => {
-                                  // Instant, promptless deletion to dynamically remove complete row & readjust others
-                                  const currentSubs = getClassSubjects(adminSclass);
+                                  // Instant, promptless deletion to dynamically remove complete row & sync across devices
+                                  const currentSubs = getClassSubjects(adminSclass, undefined, schoolConfig.classSubjects);
                                   const updated = currentSubs.filter(s => s !== sub);
-                                  
-                                  const stored = localStorage.getItem("madarsa_class_subjects");
-                                  let parsed: Record<string, string[]> = {};
-                                  if (stored) {
-                                    try { parsed = JSON.parse(stored); } catch (err) { console.error(err); }
-                                  }
-                                  parsed[adminSclass] = updated;
-                                  localStorage.setItem("madarsa_class_subjects", JSON.stringify(parsed));
+                                  saveClassSubjectsConfig(adminSclass, updated, true);
                                   
                                   setSubjectKeysMap(prev => {
                                     const next = { ...prev };
@@ -3288,8 +3407,6 @@ export default function PrincipalDashboard({
                                     delete next[sub];
                                     return next;
                                   });
-                                  
-                                  setSubjectConfigChangeCounter(prev => prev + 1);
                                 }}
                                 style={{
                                   background: '#fee2e2',
@@ -3341,19 +3458,13 @@ export default function PrincipalDashboard({
                                   e.preventDefault();
                                   const trimmed = newInlineSubjectName.trim();
                                   if (!trimmed) return;
-                                  const currentSubs = getClassSubjects(adminSclass);
+                                  const currentSubs = getClassSubjects(adminSclass, undefined, schoolConfig.classSubjects);
                                   if (currentSubs.includes(trimmed)) {
                                     alert("Subject already exists!");
                                     return;
                                   }
                                   const updated = [...currentSubs, trimmed];
-                                  const stored = localStorage.getItem("madarsa_class_subjects");
-                                  let parsed: Record<string, string[]> = {};
-                                  if (stored) {
-                                    try { parsed = JSON.parse(stored); } catch (err) { console.error(err); }
-                                  }
-                                  parsed[adminSclass] = updated;
-                                  localStorage.setItem("madarsa_class_subjects", JSON.stringify(parsed));
+                                  saveClassSubjectsConfig(adminSclass, updated, true);
                                   
                                   setAdminMarks(prev => ({
                                     ...prev,
@@ -3361,7 +3472,6 @@ export default function PrincipalDashboard({
                                   }));
                                   
                                   setNewInlineSubjectName("");
-                                  setSubjectConfigChangeCounter(prev => prev + 1);
                                 }
                               }}
                             />
@@ -3370,19 +3480,13 @@ export default function PrincipalDashboard({
                               onClick={() => {
                                 const trimmed = newInlineSubjectName.trim();
                                 if (!trimmed) return;
-                                const currentSubs = getClassSubjects(adminSclass);
+                                const currentSubs = getClassSubjects(adminSclass, undefined, schoolConfig.classSubjects);
                                 if (currentSubs.includes(trimmed)) {
                                   alert("Subject already exists!");
                                   return;
                                 }
                                 const updated = [...currentSubs, trimmed];
-                                const stored = localStorage.getItem("madarsa_class_subjects");
-                                let parsed: Record<string, string[]> = {};
-                                if (stored) {
-                                  try { parsed = JSON.parse(stored); } catch (e) { console.error(e); }
-                                }
-                                parsed[adminSclass] = updated;
-                                localStorage.setItem("madarsa_class_subjects", JSON.stringify(parsed));
+                                saveClassSubjectsConfig(adminSclass, updated, true);
                                 
                                 setAdminMarks(prev => ({
                                   ...prev,
@@ -3390,7 +3494,6 @@ export default function PrincipalDashboard({
                                 }));
                                 
                                 setNewInlineSubjectName("");
-                                setSubjectConfigChangeCounter(prev => prev + 1);
                               }}
                               style={{
                                 background: '#1e5631',
@@ -3446,8 +3549,9 @@ export default function PrincipalDashboard({
                         <th colSpan={3} id="rank" style={{ border: '1.5px solid #1e5631', padding: '6px', textAlign: 'center', fontSize: '18px', fontWeight: 900, color: '#000000' }}>
                           {(() => {
                             const currentTotal = getAdminTotalMarks();
+                            const activeSubs = getClassSubjects(adminSclass, undefined, schoolConfig.classSubjects);
                             const classResults = results.filter(r => r.className === adminSclass);
-                            const totals = classResults.map(r => getClassSubjects(adminSclass).reduce((sum, sub) => sum + (Number((r.marks || {})[sub]) || 0), 0));
+                            const totals = classResults.map(r => calculateResultTotal(r.marks, activeSubs));
                             if (!totals.includes(currentTotal)) totals.push(currentTotal);
                             totals.sort((a,b) => b-a);
                             const unique = [...new Set(totals)];
@@ -3903,26 +4007,27 @@ export default function PrincipalDashboard({
                             if (weightA !== weightB) {
                               return weightA - weightB;
                             }
-                            const totalA = Object.values(a.marks || {}).reduce((sum, v) => sum + (Number(v)||0), 0);
-                            const totalB = Object.values(b.marks || {}).reduce((sum, v) => sum + (Number(v)||0), 0);
+                            const totalA = calculateResultTotal(a.marks, getClassSubjects(a.className, a.marks, schoolConfig.classSubjects));
+                            const totalB = calculateResultTotal(b.marks, getClassSubjects(b.className, b.marks, schoolConfig.classSubjects));
                             return totalB - totalA;
                           });
 
                         return filteredResults.map((r, rIdx) => {
-                          const total = Object.values(r.marks || {}).reduce((sum, v) => sum + (Number(v)||0), 0);
-                          const numSubs = getClassSubjects(r.className).length;
+                          const activeSubs = getClassSubjects(r.className, r.marks, schoolConfig.classSubjects);
+                          const total = calculateResultTotal(r.marks, activeSubs);
+                          const numSubs = activeSubs.length;
                           const maxScore = numSubs * 100;
                           const isChecked = selectedRolls.includes(r.rollNo.toString().trim());
 
-                          // Calculate proper academic class rank dynamically
+                          // Calculate proper academic class rank dynamically across active subjects
                           const classResults = results.filter(item => 
                             item.className === r.className &&
                             (item.examType || 'Annual').toLowerCase() === selectedExamTypeTab.toLowerCase() &&
                             normalizeSession(item.session) === normalizeSession(savedRecordsYearFilter)
                           );
                           const sortedClassResults = [...classResults].sort((a, b) => {
-                            const totA = Object.values(a.marks || {}).reduce((sum, v) => sum + (Number(v)||0), 0);
-                            const totB = Object.values(b.marks || {}).reduce((sum, v) => sum + (Number(v)||0), 0);
+                            const totA = calculateResultTotal(a.marks, activeSubs);
+                            const totB = calculateResultTotal(b.marks, activeSubs);
                             return totB - totA;
                           });
                           const classRankIndex = sortedClassResults.findIndex(item => item.rollNo === r.rollNo);
@@ -4107,24 +4212,8 @@ export default function PrincipalDashboard({
                     }
                   `}} />
                   {bulkPrintResults.map((res, index) => {
-                    const subjects = getClassSubjects(res.className);
-                    const totalScore = subjects.reduce((sum, sub, i) => {
-                      let markVal = 75;
-                      const resMarks = res.marks || {};
-                      if (resMarks[sub] !== undefined) {
-                        markVal = Number(resMarks[sub]) || 0;
-                      } else {
-                        const keys = Object.keys(resMarks);
-                        const values = Object.values(resMarks);
-                        const matchKey = keys.find(k => k.toLowerCase().includes(sub.toLowerCase()) || sub.toLowerCase().includes(k.toLowerCase()));
-                        if (matchKey !== undefined) {
-                          markVal = Number(resMarks[matchKey]) || 0;
-                        } else if (i < values.length) {
-                          markVal = Number(values[i]) || 0;
-                        }
-                      }
-                      return sum + markVal;
-                    }, 0);
+                    const subjects = getClassSubjects(res.className, res.marks, schoolConfig.classSubjects);
+                    const totalScore = calculateResultTotal(res.marks, subjects);
 
                     return (
                       <div 
@@ -4357,17 +4446,7 @@ export default function PrincipalDashboard({
                           </thead>
                           <tbody>
                             {subjects.map((sub, idx) => {
-                              let mValue = 75;
-                              const resMarks = res.marks || {};
-                              if (resMarks[sub] !== undefined) {
-                                mValue = Number(resMarks[sub]) || 0;
-                              } else {
-                                const keys = Object.keys(resMarks);
-                                const values = Object.values(resMarks);
-                                const match = keys.find(k => k.toLowerCase().includes(sub.toLowerCase()) || sub.toLowerCase().includes(k.toLowerCase()));
-                                if (match !== undefined) mValue = Number(resMarks[match]) || 0;
-                                else if (idx < values.length) mValue = Number(values[idx]) || 0;
-                              }
+                              const mValue = getActiveSubjectMark(res.marks, sub, idx);
 
                               const color = [
                                 "#fce4ec", // Pinkish
@@ -6943,19 +7022,43 @@ function doPost(e) {
                       ))}
                     </select>
 
-                    <div className="pt-2">
+                    <div className="pt-2 space-y-2">
+                      <button
+                        type="button"
+                        disabled={isSyncingClassResults}
+                        onClick={() => syncClassSubjectsToSavedResults(selectedConfigClass)}
+                        className="w-full py-2.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white rounded-lg text-[11px] font-extrabold tracking-wider transition-colors cursor-pointer shadow-sm"
+                      >
+                        {isSyncingClassResults
+                          ? "⏳ Updating & Syncing..."
+                          : `🔄 Update ${selectedConfigClass} Saved Results & Sync`}
+                      </button>
+
+                      {(() => {
+                        const match = String(selectedConfigClass).trim().toUpperCase().match(/^(\d+(?:ST|ND|RD|TH))\s+([AB])$/);
+                        if (!match) return null;
+                        const peerSection = `${match[1]} ${match[2] === 'A' ? 'B' : 'A'}`;
+                        if (!customClasses.includes(peerSection)) return null;
+                        return (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const currentSubs = getClassSubjects(selectedConfigClass, undefined, schoolConfig.classSubjects);
+                              saveClassSubjectsConfig(peerSection, [...currentSubs], true);
+                              alert(`✓ ${selectedConfigClass} के ${currentSubs.length} विषय ${peerSection} में भी लागू हो गए हैं!`);
+                            }}
+                            className="w-full py-2 bg-amber-100 hover:bg-amber-200 text-amber-900 dark:bg-amber-950/60 dark:hover:bg-amber-900/60 dark:text-amber-200 border border-amber-300 dark:border-amber-800 rounded-lg text-[11px] font-bold transition-colors cursor-pointer"
+                          >
+                            📋 यही विषय {peerSection} में भी लागू करें
+                          </button>
+                        );
+                      })()}
+
                       <button
                         type="button"
                         onClick={() => {
                           if (confirm(`Do you want to reset subjects for ${selectedConfigClass} back to original school defaults?`)) {
-                            const stored = localStorage.getItem("madarsa_class_subjects");
-                            let parsed: Record<string, string[]> = {};
-                            if (stored) {
-                              try { parsed = JSON.parse(stored); } catch (e) { console.error(e); }
-                            }
-                            delete parsed[selectedConfigClass];
-                            localStorage.setItem("madarsa_class_subjects", JSON.stringify(parsed));
-                            setSubjectConfigChangeCounter(prev => prev + 1);
+                            saveClassSubjectsConfig(selectedConfigClass, null, false);
                             alert(`Subjects restored to default for ${selectedConfigClass}!`);
                           }
                         }}
@@ -6970,17 +7073,17 @@ function doPost(e) {
                   <div className="col-span-2 space-y-4">
                     <div className="border border-slate-250 dark:border-slate-800 rounded-xl p-4 bg-white dark:bg-slate-900">
                       <h4 className="text-xs font-extrabold text-slate-700 dark:text-slate-300 mb-3 flex items-center justify-between">
-                        <span>Current Subjects for {selectedConfigClass} ({getClassSubjects(selectedConfigClass).length}):</span>
-                        <span className="text-[10px] font-mono font-bold text-emerald-600 bg-emerald-50 dark:bg-emerald-950/40 px-2 py-0.5 rounded">Active</span>
+                        <span>Current Subjects for {selectedConfigClass} ({getClassSubjects(selectedConfigClass, undefined, schoolConfig.classSubjects).length}):</span>
+                        <span className="text-[10px] font-mono font-bold text-emerald-600 bg-emerald-50 dark:bg-emerald-950/40 px-2 py-0.5 rounded">Active & Synced</span>
                       </h4>
 
-                      {getClassSubjects(selectedConfigClass).length === 0 ? (
+                      {getClassSubjects(selectedConfigClass, undefined, schoolConfig.classSubjects).length === 0 ? (
                         <div className="text-center py-6 text-slate-400 dark:text-slate-500 font-bold text-xs select-none">
                           No subjects configured. Add one below!
                         </div>
                       ) : (
                         <div className="flex flex-wrap gap-2">
-                          {getClassSubjects(selectedConfigClass).map((sub) => (
+                          {getClassSubjects(selectedConfigClass, undefined, schoolConfig.classSubjects).map((sub) => (
                             <div
                               key={sub}
                               className="bg-emerald-50/70 dark:bg-emerald-950/20 border border-emerald-100 dark:border-emerald-900 text-[#1e5631] dark:text-[#a5d6a7] px-3 py-1 rounded-full flex items-center gap-1.5 font-bold text-xs shadow-sm hover:scale-105 transition-transform"
@@ -6990,16 +7093,9 @@ function doPost(e) {
                                 type="button"
                                 title={`Remove ${sub}`}
                                 onClick={() => {
-                                  const subjects = getClassSubjects(selectedConfigClass);
+                                  const subjects = getClassSubjects(selectedConfigClass, undefined, schoolConfig.classSubjects);
                                   const updated = subjects.filter(s => s !== sub);
-                                  const stored = localStorage.getItem("madarsa_class_subjects");
-                                  let parsed: Record<string, string[]> = {};
-                                  if (stored) {
-                                    try { parsed = JSON.parse(stored); } catch (e) { console.error(e); }
-                                  }
-                                  parsed[selectedConfigClass] = updated;
-                                  localStorage.setItem("madarsa_class_subjects", JSON.stringify(parsed));
-                                  setSubjectConfigChangeCounter(prev => prev + 1);
+                                  saveClassSubjectsConfig(selectedConfigClass, updated, true);
                                 }}
                                 className="w-5 h-5 rounded-full hover:bg-rose-100 dark:hover:bg-rose-950/50 flex items-center justify-center text-rose-600 transition-colors font-black cursor-pointer text-[12px] leading-none"
                               >
@@ -7024,21 +7120,14 @@ function doPost(e) {
                             e.preventDefault();
                             const input = newSubjectInput.trim();
                             if (!input) return;
-                            const subjects = getClassSubjects(selectedConfigClass);
+                            const subjects = getClassSubjects(selectedConfigClass, undefined, schoolConfig.classSubjects);
                             if (subjects.includes(input)) {
                               alert("This subject is already configured for this class!");
                               return;
                             }
                             const updated = [...subjects, input];
-                            const stored = localStorage.getItem("madarsa_class_subjects");
-                            let parsed: Record<string, string[]> = {};
-                            if (stored) {
-                              try { parsed = JSON.parse(stored); } catch (e2) { console.error(e2); }
-                            }
-                            parsed[selectedConfigClass] = updated;
-                            localStorage.setItem("madarsa_class_subjects", JSON.stringify(parsed));
+                            saveClassSubjectsConfig(selectedConfigClass, updated, true);
                             setNewSubjectInput("");
-                            setSubjectConfigChangeCounter(prev => prev + 1);
                           }
                         }}
                       />
@@ -7047,21 +7136,14 @@ function doPost(e) {
                         onClick={() => {
                           const input = newSubjectInput.trim();
                           if (!input) return;
-                          const subjects = getClassSubjects(selectedConfigClass);
+                          const subjects = getClassSubjects(selectedConfigClass, undefined, schoolConfig.classSubjects);
                           if (subjects.includes(input)) {
                             alert("This subject is already configured for this class!");
                             return;
                           }
                           const updated = [...subjects, input];
-                          const stored = localStorage.getItem("madarsa_class_subjects");
-                          let parsed: Record<string, string[]> = {};
-                          if (stored) {
-                            try { parsed = JSON.parse(stored); } catch (e) { console.error(e); }
-                          }
-                          parsed[selectedConfigClass] = updated;
-                          localStorage.setItem("madarsa_class_subjects", JSON.stringify(parsed));
+                          saveClassSubjectsConfig(selectedConfigClass, updated, true);
                           setNewSubjectInput("");
-                          setSubjectConfigChangeCounter(prev => prev + 1);
                         }}
                         className="px-4 py-2 bg-emerald-650 hover:bg-emerald-700 text-white rounded-lg text-xs font-extrabold flex items-center gap-1 cursor-pointer transition-colors"
                       >

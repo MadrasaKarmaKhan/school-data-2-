@@ -14,7 +14,9 @@ import {
   INITIAL_CONFIG, INITIAL_STUDENTS, INITIAL_RESULTS, INITIAL_TEACHERS,
   INITIAL_ADMISSIONS, INITIAL_GALLERY, INITIAL_NEWS, getStoredData, setStoredData, getSchoolClasses,
   syncDefaultSubjects,
-  normalizeSession
+  normalizeSession,
+  readStoredClassSubjects,
+  writeStoredClassSubjects
 } from './data';
 import { ArrowUp, MessageSquare, ShieldCheck, HelpCircle } from 'lucide-react';
 import { syncToFirebase, subscribeToFirebase } from './lib/firebaseUtils';
@@ -154,12 +156,30 @@ export default function App() {
           parsed.principalSub = "Director of Education, Madrasa Arabia Noorul Uloom, Karma Khan, District Sant Kabir Nagar (U.P.)\nGeneral Secretary, Jamiat Ulema Khalilabad, Sant Kabir Nagar (U.P.)";
           updated = true;
         }
+        const localSubjects = readStoredClassSubjects();
+        const hasLocalSubjects = Object.keys(localSubjects).length > 0;
+        const configSubjects = parsed?.classSubjects && typeof parsed.classSubjects === 'object' ? parsed.classSubjects : {};
+        const hasConfigSubjects = Object.keys(configSubjects).length > 0;
+        if (hasLocalSubjects) {
+          const mergedSubjects = { ...configSubjects, ...localSubjects };
+          if (JSON.stringify(mergedSubjects) !== JSON.stringify(configSubjects)) {
+            parsed.classSubjects = mergedSubjects;
+            updated = true;
+          }
+        } else if (hasConfigSubjects) {
+          writeStoredClassSubjects(configSubjects);
+        }
         if (updated) {
           localStorage.setItem('nu_config', JSON.stringify(parsed));
           setSchoolConfig(parsed);
         }
       } catch (e) {
         console.error("Migration error: ", e);
+      }
+    } else {
+      const localSubjects = readStoredClassSubjects();
+      if (Object.keys(localSubjects).length > 0) {
+        setSchoolConfig(prev => ({ ...prev, classSubjects: { ...(prev.classSubjects || {}), ...localSubjects } }));
       }
     }
 
@@ -239,13 +259,36 @@ export default function App() {
       }
     };
 
-    unsubSchoolConfig = subscribeToFirebase('schoolData', 'config', (data, fromCache, dataChanged) => {
-      if (data && dataChanged) { 
+    unsubSchoolConfig = subscribeToFirebase('schoolData', 'config', (data, fromCache, dataChanged, lastMod) => {
+      if (data && dataChanged) {
+        const localMod = parseInt(localStorage.getItem('nu_config_lastModified') || '0', 10);
+        const remoteMod = Number(lastMod) || 0;
+        const localConfigRaw = localStorage.getItem('nu_config');
+        if (localConfigRaw && localMod > 0 && localMod >= remoteMod) {
+          if (!fromCache) configLoaded = true;
+          checkHideLoading();
+          return;
+        }
         if (data.principalSub === "Sheikh-ul-Hadith & Mufti") {
           data.principalSub = "Director of Education, Madrasa Arabia Noorul Uloom, Karma Khan, District Sant Kabir Nagar (U.P.)\nGeneral Secretary, Jamiat Ulema Khalilabad, Sant Kabir Nagar (U.P.)";
         }
-        lastFirebaseData.current['config'] = JSON.stringify(data); 
-        setSchoolConfig(data); 
+        // Sync classSubjects from remote config into localStorage so ResultPortal and Dashboard always stay updated
+        if (data.classSubjects && typeof data.classSubjects === 'object') {
+          const localSubjects = readStoredClassSubjects();
+          const mergedSubjects = localMod >= remoteMod
+            ? { ...data.classSubjects, ...localSubjects }
+            : { ...localSubjects, ...data.classSubjects };
+          data.classSubjects = mergedSubjects;
+          writeStoredClassSubjects(mergedSubjects);
+        } else {
+          const localSubjects = readStoredClassSubjects();
+          if (Object.keys(localSubjects).length > 0) {
+            data.classSubjects = localSubjects;
+          }
+        }
+        lastFirebaseData.current['config'] = JSON.stringify(data);
+        setSchoolConfig(data);
+        localStorage.setItem('nu_config', JSON.stringify(data));
       }
       if (!fromCache) configLoaded = true;
       checkHideLoading();
