@@ -25,7 +25,7 @@ import {
 import { collection, onSnapshot, doc, setDoc, deleteDoc } from 'firebase/firestore';
 import { db } from '../lib/firebase';
 import { DAILY_DUAS } from '../data/duas';
-import { syncToFirebase, setFirestoreQuotaExhausted, isFirestoreQuotaExhausted } from '../lib/firebaseUtils';
+import { syncToFirebase, setFirestoreQuotaExhausted, isFirestoreQuotaExhausted, handleFirestoreError, executeSafeFirestoreWrite } from '../lib/firebaseUtils';
 
 interface PrincipalDashboardProps {
   students: Student[];
@@ -248,17 +248,28 @@ export default function PrincipalDashboard({
   const handleSaveDua = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingDua) return;
+    if (isFirestoreQuotaExhausted()) {
+      alert('Cloud daily quota reached. Please try again tomorrow.');
+      return;
+    }
     try {
-      await setDoc(doc(db, 'duas', String(editingDua.id)), {
-        id: editingDua.id,
-        title: editingDua.title,
-        arabic: editingDua.arabic,
-        translationHindi: editingDua.translationHindi,
-        translationUrdu: editingDua.translationUrdu
-      });
-      setEditingDua(null);
-      alert('Dua updated successfully! (दुआ सफलतापूर्वक सहेजी गई)');
+      const ok = await executeSafeFirestoreWrite(
+        setDoc(doc(db, 'duas', String(editingDua.id)), {
+          id: editingDua.id,
+          title: editingDua.title,
+          arabic: editingDua.arabic,
+          translationHindi: editingDua.translationHindi,
+          translationUrdu: editingDua.translationUrdu
+        })
+      );
+      if (ok) {
+        setEditingDua(null);
+        alert('Dua updated successfully! (दुआ सफलतापूर्वक सहेजी गई)');
+      } else {
+        alert('Cloud daily quota reached. Please try again tomorrow.');
+      }
     } catch (err) {
+      handleFirestoreError(err);
       console.error(err);
       alert('Error updating Dua in database.');
     }
@@ -270,20 +281,31 @@ export default function PrincipalDashboard({
       alert("Title and Arabic fields are required!");
       return;
     }
+    if (isFirestoreQuotaExhausted()) {
+      alert('Cloud daily quota reached. Please try again tomorrow.');
+      return;
+    }
     try {
       const maxId = duas.length > 0 ? Math.max(...duas.map(d => Number(d.id) || 0)) : 0;
       const nextId = maxId + 1;
-      await setDoc(doc(db, 'duas', String(nextId)), {
-        id: nextId,
-        title: newDua.title.trim(),
-        arabic: newDua.arabic.trim(),
-        translationHindi: newDua.translationHindi.trim(),
-        translationUrdu: newDua.translationUrdu.trim()
-      });
-      setShowAddDuaModal(false);
-      setNewDua({ title: '', arabic: '', translationHindi: '', translationUrdu: '' });
-      alert('New Dua added successfully! (नई दुआ सफलतापूर्वक जोड़ी गई)');
+      const ok = await executeSafeFirestoreWrite(
+        setDoc(doc(db, 'duas', String(nextId)), {
+          id: nextId,
+          title: newDua.title.trim(),
+          arabic: newDua.arabic.trim(),
+          translationHindi: newDua.translationHindi.trim(),
+          translationUrdu: newDua.translationUrdu.trim()
+        })
+      );
+      if (ok) {
+        setShowAddDuaModal(false);
+        setNewDua({ title: '', arabic: '', translationHindi: '', translationUrdu: '' });
+        alert('New Dua added successfully! (नई दुआ सफलतापूर्वक जोड़ी गई)');
+      } else {
+        alert('Cloud daily quota reached. Please try again tomorrow.');
+      }
     } catch (err) {
+      handleFirestoreError(err);
       console.error(err);
       alert('Error adding Dua to database.');
     }
@@ -291,10 +313,19 @@ export default function PrincipalDashboard({
 
   const handleDeleteDua = async (id: number) => {
     if (!confirm("Are you sure you want to delete this Dua? (क्या आप वाकई इस दुआ को हटाना चाहते हैं?)")) return;
+    if (isFirestoreQuotaExhausted()) {
+      alert('Cloud daily quota reached. Please try again tomorrow.');
+      return;
+    }
     try {
-      await deleteDoc(doc(db, 'duas', String(id)));
-      alert('Dua deleted successfully!');
+      const ok = await executeSafeFirestoreWrite(deleteDoc(doc(db, 'duas', String(id))));
+      if (ok) {
+        alert('Dua deleted successfully!');
+      } else {
+        alert('Cloud daily quota reached. Please try again tomorrow.');
+      }
     } catch (err) {
+      handleFirestoreError(err);
       console.error(err);
       alert('Error deleting Dua.');
     }
@@ -303,16 +334,27 @@ export default function PrincipalDashboard({
   const handleSaveDuaStudent = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingDuaStudent) return;
+    if (isFirestoreQuotaExhausted()) {
+      alert('Cloud daily quota reached. Please try again tomorrow.');
+      return;
+    }
     try {
-      await setDoc(doc(db, 'students', editingDuaStudent.code), {
-        name: editingDuaStudent.name.trim(),
-        className: editingDuaStudent.className,
-        rollNo: editingDuaStudent.rollNo.trim(),
-        memorizedDuas: editingDuaStudent.memorizedDuas || []
-      });
-      setEditingDuaStudent(null);
-      alert('Student profile updated successfully! (बच्चे का प्रोफ़ाइल अपडेट हो गया)');
+      const ok = await executeSafeFirestoreWrite(
+        setDoc(doc(db, 'students', editingDuaStudent.code), {
+          name: editingDuaStudent.name.trim(),
+          className: editingDuaStudent.className,
+          rollNo: editingDuaStudent.rollNo.trim(),
+          memorizedDuas: editingDuaStudent.memorizedDuas || []
+        })
+      );
+      if (ok) {
+        setEditingDuaStudent(null);
+        alert('Student profile updated successfully! (बच्चे का प्रोफ़ाइल अपडेट हो गया)');
+      } else {
+        alert('Cloud daily quota reached. Please try again tomorrow.');
+      }
     } catch (err) {
+      handleFirestoreError(err);
       console.error(err);
       alert('Database error. Could not update student.');
     }
@@ -320,10 +362,19 @@ export default function PrincipalDashboard({
 
   const handleDeleteDuaStudent = async (code: string) => {
     if (!confirm("Remove this registered student from the Dua database? (क्या आप वाकई इस छात्र को हटाना चाहते हैं?)")) return;
+    if (isFirestoreQuotaExhausted()) {
+      alert('Cloud daily quota reached. Please try again tomorrow.');
+      return;
+    }
     try {
-      await deleteDoc(doc(db, 'students', code));
-      alert('Student removed successfully.');
+      const ok = await executeSafeFirestoreWrite(deleteDoc(doc(db, 'students', code)));
+      if (ok) {
+        alert('Student removed successfully.');
+      } else {
+        alert('Cloud daily quota reached. Please try again tomorrow.');
+      }
     } catch (err) {
+      handleFirestoreError(err);
       console.error(err);
       alert('Error removing student.');
     }
@@ -519,6 +570,13 @@ export default function PrincipalDashboard({
     if (isLoggedIn) {
       syncToFirebase('schoolData', 'config', updatedConfig);
     }
+    try {
+      fetch('/api/class-subjects', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ classSubjects: parsed })
+      }).catch(() => {});
+    } catch (e) {}
 
     if (recalculateSavedResults && updatedSubjects !== null) {
       setResults(prev => {
@@ -1175,7 +1233,7 @@ export default function PrincipalDashboard({
     }
   };
 
-  const handleSaveAndRank = () => {
+  const handleSaveAndRank = async () => {
     try {
       const safeRoll = String(adminRollno ?? '').trim();
       const safeSname = String(adminSname ?? '').trim();
@@ -1192,6 +1250,30 @@ export default function PrincipalDashboard({
       if (!safeRoll || !safeSname) {
         alert("Roll No and Student Name are required to save!");
         return;
+      }
+
+      // Ensure student photo is compressed under Google Sheets' 50,000-char cell limit so students on all devices see it clearly
+      let finalPhotoUrl = adminPhoto || "";
+      if (finalPhotoUrl.startsWith('data:image') && finalPhotoUrl.length > 38000) {
+        try {
+          finalPhotoUrl = await compressBase64Image(finalPhotoUrl, 240, 280, 0.65);
+          if (finalPhotoUrl.length > 44000) {
+            finalPhotoUrl = await compressBase64Image(finalPhotoUrl, 180, 210, 0.5);
+          }
+          setAdminPhoto(finalPhotoUrl);
+        } catch (photoErr) {
+          console.warn("Could not compress student photo before save:", photoErr);
+        }
+      }
+      if (!finalPhotoUrl) {
+        // Fallback to already-saved student profile photo if available
+        const existingStu = (students || []).filter(Boolean).find(s =>
+          String(s.rollNo ?? '').trim() === safeRoll &&
+          normalizeClassName(s.className) === normalizeClassName(adminSclass)
+        );
+        if (existingStu?.photoUrl && existingStu.photoUrl !== '[Photo in portal]') {
+          finalPhotoUrl = existingStu.photoUrl;
+        }
       }
 
       const subsList = getClassSubjects(adminSclass, undefined, schoolConfig?.classSubjects);
@@ -1216,6 +1298,14 @@ export default function PrincipalDashboard({
         cleanedMarks[sub] = Number(val) || 0;
       });
 
+      const computedAbsentDays = safeAbsentDays !== ''
+        ? safeAbsentDays
+        : (() => {
+            const t = parseInt(safeTeachingDays, 10);
+            const p = parseInt(safePresentDays, 10);
+            return (!isNaN(t) && !isNaN(p) && t >= p) ? String(t - p) : '';
+          })();
+
       const newResultRecord: Result = {
         id: editingRecordId || ("r_" + Date.now() + "_" + Math.random().toString(36).substr(2, 5)),
         rollNo: safeRoll,
@@ -1224,7 +1314,7 @@ export default function PrincipalDashboard({
         studentName: safeSname,
         fatherName: safeFname,
         motherName: safeMname,
-        photoUrl: adminPhoto || "https://images.unsplash.com/photo-1539571696357-5a69c17a67c6?auto=format&fit=crop&q=80&w=200", 
+        photoUrl: finalPhotoUrl || "https://images.unsplash.com/photo-1539571696357-5a69c17a67c6?auto=format&fit=crop&q=80&w=200", 
         session: adminSession,
         marks: cleanedMarks,
         totalMarks: numSubs * 100,
@@ -1237,7 +1327,7 @@ export default function PrincipalDashboard({
         attendance: safePresentDays && safeTeachingDays ? `${safePresentDays}/${safeTeachingDays} Din` : safeAttendance,
         teachingDays: safeTeachingDays,
         presentDays: safePresentDays,
-        absentDays: safeAbsentDays,
+        absentDays: computedAbsentDays,
         examType: safeExamType,
         dateOfBirth: safeDob
       };
@@ -1269,30 +1359,46 @@ export default function PrincipalDashboard({
         syncToFirebase('schoolData', 'results', updatedResults);
       }
 
-      // Webhook Sync to Google Sheets / Excel
+      // Sync to Server Store & Google Sheets / Excel (single clean sync to avoid duplicate rows or photo loss)
       const whList = schoolConfig?.googleSheetsWebhooks || [];
       const specific = whList.find(w => w.year === newResultRecord.session || w.year === String(newResultRecord.passingYear));
       const webhookUrl = specific?.url || schoolConfig?.googleSheetsWebhookUrl || "https://script.google.com/macros/s/AKfycbyzUVQfHEceaWb4k5XMA3zQsY-MCZmeXjQDbzTJG4ElT2J83SzlLy1hQcM07Dt_cwbncQ/exec";
       
-      // 1. Sync through server proxy to bypass CORS and guarantee delivery to Google Sheets
+      let serverSynced = false;
       try {
-        fetch('/api/sync-to-sheet', {
+        const resp = await fetch('/api/sync-to-sheet', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(newResultRecord)
-        }).catch(err => console.warn("Server sheet sync error", err));
-      } catch(e) {}
+          body: JSON.stringify({ ...newResultRecord, _webhookUrl: webhookUrl })
+        });
+        serverSynced = resp.ok;
+      } catch (err) {
+        console.warn("Server sheet sync error, falling back to direct webhook:", err);
+      }
 
-      // 2. Direct browser sync with mode: 'no-cors' fallback
-      if (webhookUrl) {
+      // Direct browser webhook fallback ONLY if server proxy failed
+      if (!serverSynced && webhookUrl) {
         try {
+          const fallbackPayload = {
+            ...newResultRecord,
+            marks: {
+              ...cleanedMarks,
+              __meta: {
+                dob: safeDob,
+                td: safeTeachingDays,
+                pd: safePresentDays,
+                ad: computedAbsentDays,
+                att: newResultRecord.attendance || ''
+              }
+            }
+          };
           fetch(webhookUrl, {
             method: 'POST',
             mode: 'no-cors',
             headers: {
               'Content-Type': 'text/plain;charset=utf-8',
             },
-            body: JSON.stringify(newResultRecord)
+            body: JSON.stringify(fallbackPayload)
           }).catch(err => console.warn("Direct webhook failed", err));
         } catch(e) {}
       }
@@ -1315,7 +1421,7 @@ export default function PrincipalDashboard({
           address: safeAddress,
           className: adminSclass,
           session: adminSession,
-          photoUrl: adminPhoto || "https://images.unsplash.com/photo-1539571696357-5a69c17a67c6?auto=format&fit=crop&q=80&w=200",
+          photoUrl: finalPhotoUrl || "https://images.unsplash.com/photo-1539571696357-5a69c17a67c6?auto=format&fit=crop&q=80&w=200",
           dateOfBirth: safeDob,
           contactNo: ""
         };
@@ -1330,8 +1436,8 @@ export default function PrincipalDashboard({
           address: safeAddress,
           className: adminSclass,
           session: adminSession,
-          photoUrl: adminPhoto || updatedStudents[studentIdx].photoUrl,
-          dateOfBirth: safeDob
+          photoUrl: finalPhotoUrl || updatedStudents[studentIdx].photoUrl,
+          dateOfBirth: safeDob || updatedStudents[studentIdx].dateOfBirth
         };
       }
       setStudents(updatedStudents);
@@ -1343,7 +1449,7 @@ export default function PrincipalDashboard({
 
       setEditingRecordId(newResultRecord.id);
       setAdminMarks(cleanedMarks);
-      alert(`✓ रोल नंबर ${safeRoll} (${safeSname}) के किताबों के नंबर सुरक्षित हो गए हैं और एक्सेल शीट (Google Sheets) में सेव हो गए हैं!`);
+      alert(`✓ रोल नंबर ${safeRoll} (${safeSname}) के नंबर, फोटो, जन्मतिथि और हाज़िरी सुरक्षित सेव हो गए हैं! अब बच्चे भी इन्हें अपने रिज़ल्ट में देख सकते हैं।`);
     } catch (err: any) {
       console.error("Error saving result record:", err);
       alert(`सेव करते समय त्रुटि आई: ${err?.message || "कृपया दोबारा कोशिश करें"}`);
@@ -2853,11 +2959,17 @@ export default function PrincipalDashboard({
                     onChange={(e) => {
                       const file = e.target.files?.[0];
                       if (file) {
-                        const reader = new FileReader();
-                        reader.onloadend = () => {
-                          setAdminPhoto(reader.result as string);
-                        };
-                        reader.readAsDataURL(file);
+                        resizeImage(file, 240, 280, 0.72)
+                          .then((compressedUrl) => {
+                            setAdminPhoto(compressedUrl);
+                          })
+                          .catch(() => {
+                            const reader = new FileReader();
+                            reader.onloadend = () => {
+                              setAdminPhoto(reader.result as string);
+                            };
+                            reader.readAsDataURL(file);
+                          });
                       }
                     }}
                   />

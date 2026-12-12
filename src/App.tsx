@@ -19,10 +19,13 @@ import {
   writeStoredClassSubjects,
   safeLocalStorageSet,
   saveResultsToLocalStorage,
-  safeParseMarks
+  safeParseMarks,
+  extractMarksAndMeta,
+  isValidPhotoUrl,
+  isPlaceholderStockPhoto
 } from './data';
 import { ArrowUp, MessageSquare, ShieldCheck, HelpCircle } from 'lucide-react';
-import { syncToFirebase, subscribeToFirebase } from './lib/firebaseUtils';
+import { syncToFirebase, subscribeToFirebase, isFirestoreQuotaExhausted, markFirebaseCacheSynced } from './lib/firebaseUtils';
 import { compressBase64Image } from './lib/imageUtils';
 
 function normalizeClassName(rawClass: any): any {
@@ -257,6 +260,10 @@ export default function App() {
     let admissionsLoaded = false;
     let hasCheckedLoading = false;
 
+    if (isFirestoreQuotaExhausted()) {
+      setLoading(false);
+    }
+
     const checkHideLoading = () => {
       if (configLoaded && newsLoaded && studentsLoaded && resultsLoaded && teachersLoaded && galleryLoaded && admissionsLoaded && !hasCheckedLoading) {
         hasCheckedLoading = true;
@@ -291,7 +298,19 @@ export default function App() {
             data.classSubjects = localSubjects;
           }
         }
+        // Preserve local uploaded base64 logo/banners if Firestore doc had heavy blobs stripped
+        if (localConfigRaw) {
+          try {
+            const parsedLocal = JSON.parse(localConfigRaw);
+            for (const imgKey of ['logoUrl', 'bannerImage', 'principalPhoto', 'heroBanner', 'founderPhoto', 'stampUrl', 'signatureUrl']) {
+              if (!data[imgKey] && parsedLocal?.[imgKey]) {
+                data[imgKey] = parsedLocal[imgKey];
+              }
+            }
+          } catch (e) {}
+        }
         lastFirebaseData.current['config'] = JSON.stringify(data);
+        markFirebaseCacheSynced('schoolData', 'config', data);
         setSchoolConfig(data);
         safeLocalStorageSet('nu_config', JSON.stringify(data));
       }
@@ -331,10 +350,12 @@ export default function App() {
         });
         localStudents.forEach((ls: any) => {
           const k = `${String(ls.rollNo).trim()}_${normalizeClassName(ls.className)}_${normalizeSession(ls.session)}`;
-          studentMap.set(k, ls);
+          const remoteS = studentMap.get(k);
+          studentMap.set(k, remoteS ? { ...remoteS, ...ls, photoUrl: ls.photoUrl || remoteS.photoUrl } : ls);
         });
         const mergedStudents = Array.from(studentMap.values());
         lastFirebaseData.current['students'] = JSON.stringify(mergedStudents);
+        markFirebaseCacheSynced('schoolData', 'students', mergedStudents);
         setStudents(mergedStudents);
         setStoredData('nu_students', mergedStudents);
       }
@@ -363,13 +384,15 @@ export default function App() {
             marks: safeParseMarks(r.marks)
           });
         });
-        // Always protect local records - user entered marks must NEVER be reverted by remote
+        // Always protect local records - user entered marks & photos must NEVER be reverted by remote
         localResults.filter(Boolean).forEach((lr: any) => {
           const k = `${String(lr.rollNo ?? '').trim()}_${normalizeClassName(lr.className)}_${normalizeSession(lr.session)}_${(lr.examType || 'Annual').toLowerCase()}`;
-          resultMap.set(k, lr);
+          const remoteR = resultMap.get(k);
+          resultMap.set(k, remoteR ? { ...remoteR, ...lr, photoUrl: lr.photoUrl || remoteR.photoUrl } : lr);
         });
         const merged = Array.from(resultMap.values());
         lastFirebaseData.current['results'] = JSON.stringify(merged);
+        markFirebaseCacheSynced('schoolData', 'results', merged);
         setResults(merged);
         saveResultsToLocalStorage(merged);
       }
@@ -411,79 +434,218 @@ export default function App() {
     };
   }, []);
 
-  // Sync results from Google Sheets
+  // Sync results from Server Store & Google Sheets (and refresh whenever student opens Results tab)
   useEffect(() => {
-    const fetchFromSheets = async () => {
-      // The user provided this exact macro, so we will fetch from it by default if custom config is missing.
+    const mergeRichRecord = (base: any, incoming: any): Result => {
+      const baseHasRealPhoto = isValidPhotoUrl(base?.photoUrl) && !isPlaceholderStockPhoto(base?.photoUrl);
+      const incHasRealPhoto = isValidPhotoUrl(incoming?.photoUrl) && !isPlaceholderStockPhoto(incoming?.photoUrl);
+      const mergedPhoto = incHasRealPhoto
+        ? incoming.photoUrl
+        : (baseHasRealPhoto ? base.photoUrl : (isValidPhotoUrl(incoming?.photoUrl) ? incoming.photoUrl : (isValidPhotoUrl(base?.photoUrl) ? base.photoUrl : '')));
+
+      const cleanDob = (v: any) => {
+        const s = String(v ?? '').trim();
+        return s && s !== '12-04-2011' ? s : '';
+      };
+      const mergedDob = cleanDob(incoming?.dateOfBirth) || cleanDob(base?.dateOfBirth) || String(incoming?.dateOfBirth || base?.dateOfBirth || '');
+
+      const mergedTd = String(incoming?.teachingDays ?? '').trim() || String(base?.teachingDays ?? '').trim();
+      const mergedPd = String(incoming?.presentDays ?? '').trim() || String(base?.presentDays ?? '').trim();
+      const mergedAd = (incoming?.absentDays !== undefined && String(incoming.absentDays).trim() !== '')
+        ? String(incoming.absentDays).trim()
+        : ((base?.absentDays !== undefined && String(base.absentDays).trim() !== '') ? String(base.absentDays).trim() : '');
+      const mergedAtt = String(incoming?.attendance ?? '').trim() || String(base?.attendance ?? '').trim() || (mergedPd && mergedTd ? `${mergedPd}/${mergedTd} Din` : '');
+
+      return {
+        ...base,
+        ...incoming,
+        photoUrl: mergedPhoto,
+        dateOfBirth: mergedDob,
+        teachingDays: mergedTd,
+        presentDays: mergedPd,
+        absentDays: mergedAd,
+        attendance: mergedAtt,
+        marks: (incoming?.marks && Object.keys(incoming.marks).length > 0) ? incoming.marks : (base?.marks || {})
+      };
+    };
+
+    const normalizeRemoteResult = (r: any, fallbackSession?: string): Result => {
+      const { marks: cleanMarks, meta } = extractMarksAndMeta(r.marks);
+      const rawDob = r.dateOfBirth || r.dob || r["D.O.B"] || r["DOB"] || r["Date of Birth"] || meta.dob || "";
+      const rawAtt = String(r.attendance || meta.att || "").trim();
+      const rawTd = String(r.teachingDays || r["Teaching Days"] || meta.td || (rawAtt.includes('/') ? rawAtt.split('/')[1]?.replace(/[^\d]/g, '') : '') || "").trim();
+      const rawPd = String(r.presentDays || r["Present Day"] || r["Present Days"] || meta.pd || (rawAtt.includes('/') ? rawAtt.split('/')[0]?.replace(/[^\d]/g, '') : '') || "").trim();
+      let rawAd = (r.absentDays !== undefined && String(r.absentDays).trim() !== '')
+        ? String(r.absentDays).trim()
+        : (r["Absent Day"] !== undefined && String(r["Absent Day"]).trim() !== '')
+          ? String(r["Absent Day"]).trim()
+          : (meta.ad !== undefined && String(meta.ad).trim() !== '' ? String(meta.ad).trim() : '');
+      if (!rawAd && rawTd && rawPd) {
+        const t = parseInt(rawTd, 10);
+        const p = parseInt(rawPd, 10);
+        if (!isNaN(t) && !isNaN(p) && t >= p) rawAd = String(t - p);
+      }
+
+      return {
+        ...r,
+        rollNo: String(r.rollNo ?? '').trim(),
+        studentName: String(r.studentName || ''),
+        fatherName: String(r.fatherName || ''),
+        motherName: String(r.motherName || ''),
+        className: normalizeClassName(r.className) as ClassName,
+        session: r.session || fallbackSession || undefined,
+        examType: r.examType || 'Annual',
+        photoUrl: isValidPhotoUrl(r.photoUrl) ? r.photoUrl : '',
+        dateOfBirth: String(rawDob || ''),
+        teachingDays: rawTd,
+        presentDays: rawPd,
+        absentDays: rawAd,
+        attendance: rawAtt || (rawPd && rawTd ? `${rawPd}/${rawTd} Din` : ''),
+        marks: cleanMarks
+      };
+    };
+
+    const fetchFromServerAndSheets = async () => {
+      // 1. Fetch latest full results & classSubjects from our Express server store (fast & preserves full photo + DOB + days)
+      let serverResults: Result[] = [];
+      try {
+        const srvRes = await fetch('/api/results');
+        if (srvRes.ok) {
+          const srvJson = await srvRes.json();
+          if (srvJson?.classSubjects && typeof srvJson.classSubjects === 'object' && Object.keys(srvJson.classSubjects).length > 0) {
+            const localSubs = readStoredClassSubjects();
+            const mergedSubs = { ...srvJson.classSubjects, ...localSubs };
+            writeStoredClassSubjects(mergedSubs);
+            setSchoolConfig(prev => {
+              const prevStr = JSON.stringify(prev.classSubjects || {});
+              const nextStr = JSON.stringify(mergedSubs);
+              if (prevStr === nextStr) return prev;
+              const nextCfg = { ...prev, classSubjects: mergedSubs };
+              // Prevent remote server fetch from echoing right back to Firestore as a write
+              lastFirebaseData.current['config'] = JSON.stringify(nextCfg);
+              markFirebaseCacheSynced('schoolData', 'config', nextCfg);
+              return nextCfg;
+            });
+          }
+          if (Array.isArray(srvJson?.results)) {
+            serverResults = srvJson.results.filter(Boolean).map((r: any) => normalizeRemoteResult(r));
+          }
+        }
+      } catch (e) {
+        console.warn("Could not fetch from /api/results:", e);
+      }
+
+      // 2. Fetch from Google Sheets webhooks
       const defaultWebhookUrl = schoolConfig?.googleSheetsWebhookUrl || "https://script.google.com/macros/s/AKfycbyzUVQfHEceaWb4k5XMA3zQsY-MCZmeXjQDbzTJG4ElT2J83SzlLy1hQcM07Dt_cwbncQ/exec";
-      
       const webhooks = [...(schoolConfig?.googleSheetsWebhooks || [])];
-      
-      // Always include the default one if not already in the list
       if (defaultWebhookUrl && !webhooks.some(w => w.url === defaultWebhookUrl)) {
         webhooks.push({ year: 'Default', url: defaultWebhookUrl });
       }
 
-      if (webhooks.length === 0) return;
-
-      try {
-        const fetchPromises = webhooks.map(async (webhook) => {
-          try {
-            const response = await fetch(webhook.url);
-            const text = await response.text();
-            let data = [];
+      let sheetDeduped: Result[] = [];
+      if (webhooks.length > 0) {
+        try {
+          const fetchPromises = webhooks.map(async (webhook) => {
             try {
-              data = JSON.parse(text);
-            } catch (parseError) {
-              console.warn(`Webhook ${webhook.url} returned non-JSON data.`);
+              const response = await fetch(webhook.url);
+              const text = await response.text();
+              let data = [];
+              try {
+                data = JSON.parse(text);
+              } catch (parseError) {
+                console.warn(`Webhook ${webhook.url} returned non-JSON data.`);
+                return [];
+              }
+              if (data && Array.isArray(data)) {
+                return data
+                  .filter(Boolean)
+                  .filter((r: any) => String(r.rollNo ?? '').trim() !== '' && String(r.className ?? '').trim() !== '')
+                  .map((r: any) => normalizeRemoteResult(r, webhook.year !== 'Default' ? webhook.year : undefined));
+              }
+              return [];
+            } catch (e) {
+              console.warn(`Could not fetch from Google Sheets ${webhook.url}:`, e);
               return [];
             }
-            if (data && Array.isArray(data)) {
-               return data.filter(Boolean).map((r: any) => ({
-                 ...r,
-                 rollNo: String(r.rollNo || ''),
-                 studentName: String(r.studentName || ''),
-                 className: normalizeClassName(r.className),
-                 session: r.session || (webhook.year !== 'Default' ? webhook.year : undefined),
-                 dateOfBirth: r.dateOfBirth || r.dob || r["D.O.B"] || r["DOB"] || r["Date of Birth"] || "",
-                 marks: safeParseMarks(r.marks)
-               }));
-            }
-            return [];
-          } catch(e) {
-            console.warn(`Could not fetch from Google Sheets ${webhook.url}:`, e);
-            return [];
-          }
-        });
+          });
 
-        const allResultsArrays = await Promise.all(fetchPromises);
-        const mapped = allResultsArrays.flat();
+          const allResultsArrays = await Promise.all(fetchPromises);
+          const rawSheetRows = allResultsArrays.flat();
 
-        if (mapped.length > 0) {
-           setResults(prev => {
-             const existingMap = new Map();
-             prev.forEach(r => existingMap.set(`${String(r.rollNo).trim()}-${normalizeClassName(r.className)}-${normalizeSession(r.session)}-${(r.examType || 'Annual').toLowerCase()}`, r));
-             
-             let changed = false;
-             mapped.forEach(gsResult => {
-               const key = `${String(gsResult.rollNo).trim()}-${normalizeClassName(gsResult.className)}-${normalizeSession(gsResult.session)}-${(gsResult.examType || 'Annual').toLowerCase()}`;
-               if (!existingMap.has(key)) {
-                 existingMap.set(key, gsResult);
-                 changed = true;
-               }
-             });
-             
-             return changed ? Array.from(existingMap.values()) : prev;
-           });
+          // Deduplicate sheet rows: later rows in the sheet are NEWER saves, while preserving any photo/DOB/days from earlier rows!
+          const sheetMap = new Map<string, Result>();
+          rawSheetRows.forEach((row) => {
+            const key = `${String(row.rollNo).trim()}-${normalizeClassName(row.className)}-${normalizeSession(row.session)}-${(row.examType || 'Annual').toLowerCase()}`;
+            const prevRow = sheetMap.get(key);
+            sheetMap.set(key, prevRow ? mergeRichRecord(prevRow, row) : row);
+          });
+          sheetDeduped = Array.from(sheetMap.values());
+        } catch (e) {
+          console.error("Error during multiple sheets fetch", e);
         }
-      } catch (e) {
-        console.error("Error during multiple sheets fetch", e);
+      }
+
+      if (sheetDeduped.length > 0 || serverResults.length > 0) {
+        setResults(prev => {
+          const existingMap = new Map<string, Result>();
+          prev.filter(Boolean).forEach(r => {
+            const key = `${String(r.rollNo ?? '').trim()}-${normalizeClassName(r.className)}-${normalizeSession(r.session)}-${(r.examType || 'Annual').toLowerCase()}`;
+            existingMap.set(key, r);
+          });
+
+          let changed = false;
+
+          // Merge Google Sheets rows: add missing students OR fill missing photo/DOB/attendance on existing rows (without overwriting locally modified marks)
+          const localModTs = parseInt(localStorage.getItem('nu_results_lastModified') || '0', 10);
+          sheetDeduped.forEach(gsResult => {
+            const key = `${String(gsResult.rollNo).trim()}-${normalizeClassName(gsResult.className)}-${normalizeSession(gsResult.session)}-${(gsResult.examType || 'Annual').toLowerCase()}`;
+            const existing = existingMap.get(key);
+            if (!existing) {
+              existingMap.set(key, gsResult);
+              changed = true;
+            } else {
+              // If user is a student (no recent local edits) OR existing is missing photo/DOB/days, enrich it!
+              const merged = localModTs > 0
+                ? mergeRichRecord(gsResult, existing) // keep local marks & values, fill missing fields from sheet
+                : mergeRichRecord(existing, gsResult); // student device: take newest sheet record + preserve fields
+              if (JSON.stringify(merged) !== JSON.stringify(existing)) {
+                existingMap.set(key, merged);
+                changed = true;
+              }
+            }
+          });
+
+          // Merge server store results (highest freshness for student devices — has full photo, DOB, teaching/present/absent days!)
+          serverResults.forEach(srvResult => {
+            const key = `${String(srvResult.rollNo).trim()}-${normalizeClassName(srvResult.className)}-${normalizeSession(srvResult.session)}-${(srvResult.examType || 'Annual').toLowerCase()}`;
+            const existing = existingMap.get(key);
+            const srvSavedAt = Number((srvResult as any)._savedAt) || 0;
+            if (!existing) {
+              existingMap.set(key, srvResult);
+              changed = true;
+            } else {
+              const merged = (localModTs > srvSavedAt && localModTs > 0)
+                ? mergeRichRecord(srvResult, existing)
+                : mergeRichRecord(existing, srvResult);
+              if (JSON.stringify(merged) !== JSON.stringify(existing)) {
+                existingMap.set(key, merged);
+                changed = true;
+              }
+            }
+          });
+
+          if (!changed) return prev;
+          const nextArr = Array.from(existingMap.values());
+          // Mark remote server/Sheet merge as already known so handleSync does NOT echo all 300+ rows back to Firestore
+          lastFirebaseData.current['results'] = JSON.stringify(nextArr);
+          markFirebaseCacheSynced('schoolData', 'results', nextArr);
+          return nextArr;
+        });
       }
     };
-    
-    // Call the feature
-    fetchFromSheets();
-  }, [schoolConfig?.googleSheetsWebhookUrl, JSON.stringify(schoolConfig?.googleSheetsWebhooks), isLoggedIn]);
+
+    fetchFromServerAndSheets();
+  }, [schoolConfig?.googleSheetsWebhookUrl, JSON.stringify(schoolConfig?.googleSheetsWebhooks), currentTab === 'results']);
 
   const handleSync = useCallback((key: string, data: any, extraStorage?: string) => {
     try {
@@ -501,22 +663,24 @@ export default function App() {
       if (initialRenderFlags.current[key]) {
         initialRenderFlags.current[key] = false;
         lastFirebaseData.current[key] = dataStr;
+        markFirebaseCacheSynced('schoolData', key, data);
         return;
       }
       
       if (dataStr === lastFirebaseData.current[key]) {
         return;
       }
-      
+
+      lastFirebaseData.current[key] = dataStr;
       safeLocalStorageSet(`nu_${key}_lastModified`, Date.now().toString());
-      if (isLoggedIn) {
+      if (isLoggedInRef.current && !isFirestoreQuotaExhausted()) {
         const timer = setTimeout(() => syncToFirebase('schoolData', key, data), 2000);
         return () => clearTimeout(timer);
       }
     } catch (err) {
       console.error(`Error in handleSync for ${key}:`, err);
     }
-  }, [isLoggedIn]);
+  }, []);
 
   useEffect(() => { const cleanup = handleSync('students', students); if (cleanup) return cleanup; }, [students, handleSync]);
   useEffect(() => { const cleanup = handleSync('results', results, 'madarsa_records'); if (cleanup) return cleanup; }, [results, handleSync]);

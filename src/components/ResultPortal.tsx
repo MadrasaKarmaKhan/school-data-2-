@@ -3,7 +3,7 @@ import { Search, Printer, RefreshCw, Award } from 'lucide-react';
 import { Result, ClassName, SchoolConfig, Student } from '../types';
 import html2canvas from 'html2canvas';
 import { jsPDF } from 'jspdf';
-import { getClassSubjects, getSchoolClasses, getSchoolSessions, matchClasses, formatSessionDisplay, getActiveSubjectMark, calculateResultTotal } from '../data';
+import { getClassSubjects, getSchoolClasses, getSchoolSessions, matchClasses, formatSessionDisplay, getActiveSubjectMark, calculateResultTotal, isValidPhotoUrl, isPlaceholderStockPhoto } from '../data';
 import { removeBlackBackground } from '../lib/removeBlack';
 import confetti from 'canvas-confetti';
 
@@ -1327,16 +1327,40 @@ export default function ResultPortal({ results, config, students }: ResultPortal
                       overflow: 'hidden'
                     }}
                   >
-                    {foundResult.photoUrl ? (
-                      <img 
-                        src={foundResult.photoUrl} 
-                        alt="Candidate Portrait" 
-                        style={{ width: '100%', height: '100%', objectFit: 'cover' }} 
-                        referrerPolicy="no-referrer"
-                      />
-                    ) : (
-                      <span id="photoText" style={{ color: '#2e7d32', fontSize: '13px', fontWeight: 'bold' }}>Photo</span>
-                    )}
+                    {(() => {
+                      const matchedStu =
+                        students?.find(
+                          s =>
+                            s &&
+                            String(s.rollNo ?? '').trim() === String(foundResult.rollNo ?? '').trim() &&
+                            matchClasses(s.className, foundResult.className)
+                        ) ||
+                        students?.find(
+                          s => s && String(s.rollNo ?? '').trim() === String(foundResult.rollNo ?? '').trim()
+                        );
+                      const resultHasRealPhoto = isValidPhotoUrl(foundResult.photoUrl) && !isPlaceholderStockPhoto(foundResult.photoUrl);
+                      const studentHasRealPhoto = isValidPhotoUrl(matchedStu?.photoUrl) && !isPlaceholderStockPhoto(matchedStu?.photoUrl);
+                      const displayPhoto = resultHasRealPhoto
+                        ? foundResult.photoUrl
+                        : studentHasRealPhoto
+                          ? matchedStu!.photoUrl
+                          : isValidPhotoUrl(foundResult.photoUrl)
+                            ? foundResult.photoUrl
+                            : isValidPhotoUrl(matchedStu?.photoUrl)
+                              ? matchedStu!.photoUrl
+                              : '';
+
+                      return displayPhoto ? (
+                        <img 
+                          src={displayPhoto} 
+                          alt="Candidate Portrait" 
+                          style={{ width: '100%', height: '100%', objectFit: 'cover' }} 
+                          referrerPolicy="no-referrer"
+                        />
+                      ) : (
+                        <span id="photoText" style={{ color: '#2e7d32', fontSize: '13px', fontWeight: 'bold' }}>Photo</span>
+                      );
+                    })()}
                   </div>
                 </div>
 
@@ -1411,7 +1435,23 @@ export default function ResultPortal({ results, config, students }: ResultPortal
                     <span style={{ fontSize: '15px', fontWeight: 800 }}>D.O.B:</span> 
                     <input 
                       readOnly 
-                      value={foundResult.dateOfBirth || students?.find(s => s && String(s.rollNo ?? '').trim() === String(foundResult.rollNo ?? '').trim())?.dateOfBirth || ""} 
+                      value={(() => {
+                        const matchedStu =
+                          students?.find(
+                            s =>
+                              s &&
+                              String(s.rollNo ?? '').trim() === String(foundResult.rollNo ?? '').trim() &&
+                              matchClasses(s.className, foundResult.className)
+                          ) ||
+                          students?.find(
+                            s => s && String(s.rollNo ?? '').trim() === String(foundResult.rollNo ?? '').trim()
+                          );
+                        const resDob = String(foundResult.dateOfBirth || '').trim();
+                        const stuDob = String(matchedStu?.dateOfBirth || '').trim();
+                        if (resDob && resDob !== '12-04-2011') return resDob;
+                        if (stuDob && stuDob !== '12-04-2011') return stuDob;
+                        return resDob || stuDob || "";
+                      })()} 
                       style={{ 
                         fontSize: '16px', 
                         fontWeight: 900, 

@@ -5,6 +5,7 @@ import { motion, AnimatePresence } from 'motion/react';
 import confetti from 'canvas-confetti';
 import { doc, updateDoc, collection, onSnapshot } from 'firebase/firestore';
 import { db } from '../lib/firebase';
+import { isFirestoreQuotaExhausted, handleFirestoreError, executeSafeFirestoreWrite } from '../lib/firebaseUtils';
 import { getSchoolClasses } from '../data';
 import DuaAuth, { DuaStudent } from './DuaAuth';
 import { SchoolConfig } from '../types';
@@ -40,7 +41,7 @@ export default function DuaPage({ config }: DuaPageProps) {
 
   // Real-time listener for students to calculate ranks
   useEffect(() => {
-    if (!student) return;
+    if (!student || isFirestoreQuotaExhausted()) return;
     const unsub = onSnapshot(
       collection(db, 'students'), 
       (snapshot) => {
@@ -64,7 +65,7 @@ export default function DuaPage({ config }: DuaPageProps) {
         }
       },
       (error: any) => {
-        if (error?.code === 'resource-exhausted') {
+        if (handleFirestoreError(error)) {
           console.warn("Firebase Quota Exceeded for students collection. Using local state.");
         } else {
           console.error("Error fetching students:", error);
@@ -85,8 +86,7 @@ export default function DuaPage({ config }: DuaPageProps) {
   useEffect(() => {
     const savedCode = localStorage.getItem('dua_student_code');
     if (savedCode) {
-      // Just set a dummy till real data arrives or do a fetch
-      // For simplicity we will wait for them to click login, but we can auto-fetch:
+      if (isFirestoreQuotaExhausted()) return;
       const fetchStud = async () => {
         const { getDoc } = await import('firebase/firestore');
         try {
@@ -104,7 +104,9 @@ export default function DuaPage({ config }: DuaPageProps) {
            } else {
              localStorage.removeItem('dua_student_code');
            }
-        }catch(e){}
+        } catch(e) {
+          handleFirestoreError(e);
+        }
       };
       fetchStud();
     }
@@ -182,10 +184,12 @@ export default function DuaPage({ config }: DuaPageProps) {
     }
     
     setMemorizedDuas(newMemorized);
-    if (student) {
-      updateDoc(doc(db, 'students', student.code), {
-        memorizedDuas: newMemorized
-      }).catch(err => console.error("Error updating firebase: ", err));
+    if (student && !isFirestoreQuotaExhausted()) {
+      executeSafeFirestoreWrite(
+        updateDoc(doc(db, 'students', student.code), {
+          memorizedDuas: newMemorized
+        })
+      );
     }
   };
 

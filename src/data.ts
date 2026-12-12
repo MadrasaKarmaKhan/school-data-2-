@@ -402,23 +402,64 @@ export const saveResultsToLocalStorage = (resultsData: Result[], timestamp?: str
   safeLocalStorageSet('nu_results_lastModified', ts);
 };
 
-export const safeParseMarks = (rawMarks: any): Record<string, number> => {
-  if (!rawMarks) return {};
+export interface EmbeddedResultMeta {
+  dob?: string;
+  td?: string;
+  pd?: string;
+  ad?: string;
+  att?: string;
+}
+
+export const isValidPhotoUrl = (url: any): boolean => {
+  if (!url || typeof url !== 'string') return false;
+  const trimmed = url.trim();
+  if (!trimmed) return false;
+  if (trimmed === '[Photo in portal]' || trimmed === 'null' || trimmed === 'undefined') return false;
+  return trimmed.startsWith('data:image') || trimmed.startsWith('http://') || trimmed.startsWith('https://') || trimmed.startsWith('/');
+};
+
+export const isPlaceholderStockPhoto = (url: any): boolean => {
+  if (!url || typeof url !== 'string') return false;
+  return url.includes('images.unsplash.com/photo-1539571696357-5a69c17a67c6');
+};
+
+export const extractMarksAndMeta = (rawMarks: any): { marks: Record<string, number>; meta: EmbeddedResultMeta } => {
+  let obj: Record<string, any> = {};
+  if (!rawMarks) return { marks: {}, meta: {} };
   if (typeof rawMarks === 'string') {
     try {
       const parsed = JSON.parse(rawMarks);
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        return parsed;
+        obj = parsed;
       }
     } catch (e) {
-      return {};
+      return { marks: {}, meta: {} };
     }
-    return {};
+  } else if (typeof rawMarks === 'object' && !Array.isArray(rawMarks)) {
+    obj = rawMarks;
   }
-  if (typeof rawMarks === 'object' && !Array.isArray(rawMarks)) {
-    return rawMarks;
+
+  let meta: EmbeddedResultMeta = {};
+  if (obj.__meta && typeof obj.__meta === 'object') {
+    meta = {
+      dob: obj.__meta.dob ? String(obj.__meta.dob) : '',
+      td: obj.__meta.td ? String(obj.__meta.td) : '',
+      pd: obj.__meta.pd ? String(obj.__meta.pd) : '',
+      ad: obj.__meta.ad !== undefined && obj.__meta.ad !== null ? String(obj.__meta.ad) : '',
+      att: obj.__meta.att ? String(obj.__meta.att) : ''
+    };
   }
-  return {};
+
+  const cleanMarks: Record<string, number> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (k.startsWith('__')) continue;
+    cleanMarks[k] = Number(v) || 0;
+  }
+  return { marks: cleanMarks, meta };
+};
+
+export const safeParseMarks = (rawMarks: any): Record<string, number> => {
+  return extractMarksAndMeta(rawMarks).marks;
 };
 
 export const setStoredData = <T>(key: string, value: T): void => {
@@ -670,7 +711,7 @@ export const getClassSubjects = (
 
   // 2. Fallback: If class has no custom subjects configured, inspect saved marks keys
   if (marks && !Array.isArray(marks) && typeof marks === 'object') {
-    const keys = Object.keys(marks);
+    const keys = Object.keys(marks).filter(k => !k.startsWith('__'));
     if (keys.length > 0) {
       if (canonicalClass === "L.K.G" && keys.length === 10 && keys.includes("Science") && keys.includes("Social Science")) {
         return [...DEFAULT_LKG_SUBJECTS];

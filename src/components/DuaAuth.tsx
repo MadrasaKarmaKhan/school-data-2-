@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { doc, getDoc, setDoc, collection, query, where, getDocs } from 'firebase/firestore';
 import { db } from '../lib/firebase';
+import { isFirestoreQuotaExhausted, handleFirestoreError, executeSafeFirestoreWrite } from '../lib/firebaseUtils';
 import { getSchoolClasses } from '../data';
 import { Sparkles, Key, UserPlus, LogIn, Award, Copy, Check, Info, Search, HelpCircle, ArrowLeft } from 'lucide-react';
 import { motion } from 'motion/react';
@@ -100,6 +101,10 @@ export default function DuaAuth({ onLogin, config }: DuaAuthProps) {
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!loginCode.trim()) return;
+    if (isFirestoreQuotaExhausted()) {
+      setLoginError('Daily cloud quota limit reached. Please try again tomorrow.');
+      return;
+    }
     setLoading(true);
     setLoginError('');
     try {
@@ -118,8 +123,12 @@ export default function DuaAuth({ onLogin, config }: DuaAuthProps) {
         setLoginError('Invalid Code. No student found.');
       }
     } catch (err) {
-      console.error(err);
-      setLoginError('Network Error. Please try again.');
+      if (handleFirestoreError(err)) {
+        setLoginError('Daily cloud quota limit reached. Please try again tomorrow.');
+      } else {
+        console.error(err);
+        setLoginError('Network Error. Please try again.');
+      }
     }
     setLoading(false);
   };
@@ -128,6 +137,10 @@ export default function DuaAuth({ onLogin, config }: DuaAuthProps) {
     e.preventDefault();
     if (!regName.trim() || !regRoll.trim()) {
       setRegError('Please provide Name and Roll No');
+      return;
+    }
+    if (isFirestoreQuotaExhausted()) {
+      setRegError('सर्वर की दैनिक सीमा (Daily Quota) पूरी हो गई है। कृपया कल प्रयास करें।');
       return;
     }
     setLoading(true);
@@ -150,15 +163,19 @@ export default function DuaAuth({ onLogin, config }: DuaAuthProps) {
         memorizedDuas: []
       };
       
-      await setDoc(doc(db, 'students', code), newStudent);
-      setRegCodeOut(code);
+      const saved = await executeSafeFirestoreWrite(setDoc(doc(db, 'students', code), newStudent));
+      if (!saved) {
+        setRegError('सर्वर की दैनिक सीमा (Daily Quota) पूरी हो गई है। कृपया कल प्रयास करें।');
+      } else {
+        setRegCodeOut(code);
+      }
     } catch (err: any) {
-      console.error(err);
-      if (err?.code === 'resource-exhausted') {
-        setRegError('सर्वर बहुत व्यस्त है (Quota Exceeded)। कृपया कल प्रयास करें।');
+      if (handleFirestoreError(err)) {
+        setRegError('सर्वर की दैनिक सीमा (Daily Quota) पूरी हो गई है। कृपया कल प्रयास करें।');
       } else if (err?.code === 'permission-denied') {
         setRegError('Permission Denied (अनुमति नहीं है)।');
       } else {
+        console.error(err);
         setRegError(err instanceof Error ? err.message : String(err));
       }
     }
@@ -169,6 +186,10 @@ export default function DuaAuth({ onLogin, config }: DuaAuthProps) {
     e.preventDefault();
     if (!findRoll.trim() && !findName.trim()) {
       setFindError('Please enter details to search (लिखें: अपना रोल नंबर या नाम)');
+      return;
+    }
+    if (isFirestoreQuotaExhausted()) {
+      setFindError('Server daily quota limit reached. Please try again tomorrow.');
       return;
     }
     setLoading(true);
@@ -222,10 +243,10 @@ export default function DuaAuth({ onLogin, config }: DuaAuthProps) {
         setFindError('No matching student found. Please check spelling, Class, or Roll No. (कोई छात्र नहीं मिला, कृपया स्पेलिंग या रोल नंबर जांचें)');
       }
     } catch (err: any) {
-      console.error(err);
-      if (err?.code === 'resource-exhausted') {
-        setFindError('Server is currently too busy (Quota Exceeded). Please try again later.');
+      if (handleFirestoreError(err)) {
+        setFindError('Server daily quota limit reached. Please try again tomorrow.');
       } else {
+        console.error(err);
         setFindError('Connection error. Please try again.');
       }
     } finally {
