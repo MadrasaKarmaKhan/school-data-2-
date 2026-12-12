@@ -17,7 +17,10 @@ import {
   readStoredClassSubjects,
   writeStoredClassSubjects,
   calculateResultTotal,
-  getActiveSubjectMark
+  getActiveSubjectMark,
+  safeLocalStorageSet,
+  saveResultsToLocalStorage,
+  setStoredData
 } from '../data';
 import { collection, onSnapshot, doc, setDoc, deleteDoc } from 'firebase/firestore';
 import { db } from '../lib/firebase';
@@ -511,8 +514,8 @@ export default function PrincipalDashboard({
       classSubjects: parsed
     };
     setSchoolConfig(updatedConfig);
-    localStorage.setItem('nu_config', JSON.stringify(updatedConfig));
-    localStorage.setItem('nu_config_lastModified', nowTs);
+    safeLocalStorageSet('nu_config', JSON.stringify(updatedConfig));
+    safeLocalStorageSet('nu_config_lastModified', nowTs);
     if (isLoggedIn) {
       syncToFirebase('schoolData', 'config', updatedConfig);
     }
@@ -520,7 +523,7 @@ export default function PrincipalDashboard({
     if (recalculateSavedResults && updatedSubjects !== null) {
       setResults(prev => {
         let changed = false;
-        const nextResults = prev.map(r => {
+        const nextResults = prev.filter(Boolean).map(r => {
           if (canonicalizeSubjectClassKey(r.className) !== canonical) {
             return r;
           }
@@ -536,9 +539,7 @@ export default function PrincipalDashboard({
           };
         });
         if (changed) {
-          localStorage.setItem("madarsa_records", JSON.stringify(nextResults));
-          localStorage.setItem("nu_results", JSON.stringify(nextResults));
-          localStorage.setItem("nu_results_lastModified", nowTs);
+          saveResultsToLocalStorage(nextResults, nowTs);
           if (isLoggedIn) {
             syncToFirebase('schoolData', 'results', nextResults);
           }
@@ -588,9 +589,7 @@ export default function PrincipalDashboard({
       });
 
       setResults(nextResults);
-      localStorage.setItem("madarsa_records", JSON.stringify(nextResults));
-      localStorage.setItem("nu_results", JSON.stringify(nextResults));
-      localStorage.setItem("nu_results_lastModified", nowTs);
+      saveResultsToLocalStorage(nextResults, nowTs);
       if (isLoggedIn) {
         syncToFirebase('schoolData', 'results', nextResults);
       }
@@ -954,8 +953,8 @@ export default function PrincipalDashboard({
     const updated = [...students, created];
     setStudents(updated);
     const nowTs = Date.now().toString();
-    localStorage.setItem('nu_students', JSON.stringify(updated));
-    localStorage.setItem('nu_students_lastModified', nowTs);
+    setStoredData('nu_students', updated);
+    safeLocalStorageSet('nu_students_lastModified', nowTs);
     if (isLoggedIn) {
       syncToFirebase('schoolData', 'students', updated);
     }
@@ -975,11 +974,11 @@ export default function PrincipalDashboard({
 
   const handleDeleteStudent = (id: string) => {
     if (confirm("Are you sure you want to remove this student?")) {
-      const updated = students.filter(s => s.id !== id);
+      const updated = students.filter(s => s && s.id !== id);
       setStudents(updated);
       const nowTs = Date.now().toString();
-      localStorage.setItem('nu_students', JSON.stringify(updated));
-      localStorage.setItem('nu_students_lastModified', nowTs);
+      setStoredData('nu_students', updated);
+      safeLocalStorageSet('nu_students_lastModified', nowTs);
       if (isLoggedIn) {
         syncToFirebase('schoolData', 'students', updated);
       }
@@ -1001,10 +1000,11 @@ export default function PrincipalDashboard({
 
     const normClass = normalizeClassName(editStudent.className);
     const normSession = normalizeSession(editStudent.session);
+    const editRoll = String(editStudent.rollNo ?? '').trim();
     // Check duplicate roll number, excluding current student, within the same class and session
-    const duplicate = students.find(s => 
+    const duplicate = students.filter(Boolean).find(s => 
       s.id !== editStudent.id && 
-      s.rollNo.toString().trim() === editStudent.rollNo.toString().trim() &&
+      String(s.rollNo ?? '').trim() === editRoll &&
       normalizeClassName(s.className) === normClass &&
       normalizeSession(s.session) === normSession
     );
@@ -1013,19 +1013,19 @@ export default function PrincipalDashboard({
       return;
     }
 
-    const updated = students.map(s => s.id === editStudent.id ? editStudent : s);
+    const updated = students.filter(Boolean).map(s => s.id === editStudent.id ? editStudent : s);
     setStudents(updated);
     const nowTs = Date.now().toString();
-    localStorage.setItem('nu_students', JSON.stringify(updated));
-    localStorage.setItem('nu_students_lastModified', nowTs);
+    setStoredData('nu_students', updated);
+    safeLocalStorageSet('nu_students_lastModified', nowTs);
     if (isLoggedIn) {
       syncToFirebase('schoolData', 'students', updated);
     }
     // Also synchronize updated student information with existing results to prevent mismatches
     setResults(prev => {
       let changed = false;
-      const updatedResults = prev.map(res => {
-        if (res.rollNo.toString().trim() === editStudent.rollNo.toString().trim() &&
+      const updatedResults = prev.filter(Boolean).map(res => {
+        if (String(res.rollNo ?? '').trim() === editRoll &&
             normalizeClassName(res.className) === normClass) {
           changed = true;
           return {
@@ -1042,9 +1042,7 @@ export default function PrincipalDashboard({
         return res;
       });
       if (changed) {
-        localStorage.setItem("madarsa_records", JSON.stringify(updatedResults));
-        localStorage.setItem("nu_results", JSON.stringify(updatedResults));
-        localStorage.setItem("nu_results_lastModified", nowTs);
+        saveResultsToLocalStorage(updatedResults, nowTs);
         if (isLoggedIn) {
           syncToFirebase('schoolData', 'results', updatedResults);
         }
@@ -1057,14 +1055,14 @@ export default function PrincipalDashboard({
 
   // Result CRUD functions With Auto Grade Computation
   const getAdminTotalMarks = () => {
-    return getClassSubjects(adminSclass).reduce((sum, sub) => {
+    return getClassSubjects(adminSclass, undefined, schoolConfig?.classSubjects).reduce((sum, sub) => {
       const val = adminMarks[sub] !== undefined ? adminMarks[sub] : 75;
       return sum + (Number(val) || 0);
     }, 0);
   };
 
   const loadStudentAndResult = (roll: string, targetClass: ClassName, targetSession: string, targetExamType: string) => {
-    const trimmedRoll = roll.trim();
+    const trimmedRoll = String(roll ?? '').trim();
     if (!trimmedRoll) {
       setEditingRecordId(null);
       return;
@@ -1074,26 +1072,26 @@ export default function PrincipalDashboard({
     const normExam = (targetExamType || "Annual").toLowerCase();
 
     // Look in results state AND localStorage to guarantee most recent saved marks are found!
-    let allResults = results;
+    let allResults = results.filter(Boolean);
     try {
-      const stored = localStorage.getItem("madarsa_records") || localStorage.getItem("nu_results");
+      const stored = localStorage.getItem("nu_results") || localStorage.getItem("madarsa_records");
       if (stored) {
         const parsed = JSON.parse(stored);
         if (Array.isArray(parsed) && parsed.length > 0) {
-          allResults = parsed;
+          allResults = parsed.filter(Boolean);
         }
       }
     } catch(e) {}
 
     const existingResult = allResults.find(r => 
-      r.rollNo.toString().trim() === trimmedRoll &&
+      String(r.rollNo ?? '').trim() === trimmedRoll &&
       normalizeClassName(r.className) === normClass &&
       normalizeSession(r.session) === normSess &&
       (r.examType || "Annual").toLowerCase() === normExam
     );
 
-    const existingStudent = students.find(s => 
-      s.rollNo.toString().trim() === trimmedRoll &&
+    const existingStudent = students.filter(Boolean).find(s => 
+      String(s.rollNo ?? '').trim() === trimmedRoll &&
       normalizeClassName(s.className) === normClass &&
       normalizeSession(s.session) === normSess
     );
@@ -1178,162 +1176,178 @@ export default function PrincipalDashboard({
   };
 
   const handleSaveAndRank = () => {
-    if (!adminRollno.trim() || !adminSname.trim()) {
-      alert("Roll No and Student Name are required to save!");
-      return;
-    }
-
-    const subsList = getClassSubjects(adminSclass, undefined, schoolConfig.classSubjects);
-    const numSubs = subsList.length;
-    const totalObtained = getAdminTotalMarks();
-    const percentage = numSubs > 0 ? (totalObtained / numSubs) : 0;
-    const isPassed = percentage >= 23;
-    const computedDivision = adminDivision || "";
-
-    let parsedPassingYear = 2026;
-    if (adminSession && adminSession.includes("-")) {
-      const parts = adminSession.split("-");
-      const secondPart = parseInt(parts[1], 10);
-      if (!isNaN(secondPart)) {
-        parsedPassingYear = secondPart;
-      }
-    }
-
-    const cleanedMarks: Record<string, number> = {};
-    subsList.forEach(sub => {
-      const val = adminMarks[sub] !== undefined ? adminMarks[sub] : 75;
-      cleanedMarks[sub] = Number(val) || 0;
-    });
-
-    const newResultRecord: Result = {
-      id: editingRecordId || ("r_" + Date.now() + "_" + Math.random().toString(36).substr(2, 5)),
-      rollNo: adminRollno.trim(),
-      className: adminSclass,
-      passingYear: parsedPassingYear,
-      studentName: adminSname.trim(),
-      fatherName: adminFname.trim(),
-      motherName: adminMname.trim(),
-      photoUrl: adminPhoto || "https://images.unsplash.com/photo-1539571696357-5a69c17a67c6?auto=format&fit=crop&q=80&w=200", 
-      session: adminSession,
-      marks: cleanedMarks,
-      totalMarks: numSubs * 100,
-      percentage: percentage,
-      isPassed: isPassed,
-      address: adminAddress,
-      regNo: adminRegNo,
-      udise: adminUdise,
-      division: computedDivision,
-      attendance: adminPresentDays && adminTeachingDays ? `${adminPresentDays}/${adminTeachingDays} Din` : adminAttendance.trim(),
-      teachingDays: adminTeachingDays.trim(),
-      presentDays: adminPresentDays.trim(),
-      absentDays: adminAbsentDays.trim(),
-      examType: adminExamType,
-      dateOfBirth: adminDob.trim()
-    };
-
-    // Filter old matching record: match by editingRecordId IF set, OR by (rollNo + className + session + examType)
-    const updatedResults = results.filter(r => {
-      if (editingRecordId && r.id && r.id === editingRecordId) {
-        return false;
-      }
-      const matchRoll = r.rollNo.toString().trim() === adminRollno.toString().trim();
-      const matchClass = normalizeClassName(r.className) === normalizeClassName(adminSclass);
-      const matchSession = normalizeSession(r.session) === normalizeSession(adminSession);
-      const matchExam = (r.examType || 'Annual').toLowerCase() === adminExamType.toLowerCase();
-      return !(matchRoll && matchClass && matchSession && matchExam);
-    });
-    updatedResults.push(newResultRecord);
-
-    // Sort by total obtained score across active subjects descending to determine ranks
-    updatedResults.sort((a,b) => {
-      const totalA = calculateResultTotal(a.marks, getClassSubjects(a.className, a.marks, schoolConfig.classSubjects));
-      const totalB = calculateResultTotal(b.marks, getClassSubjects(b.className, b.marks, schoolConfig.classSubjects));
-      return totalB - totalA;
-    });
-
-    const nowTs = Date.now().toString();
-    setResults(updatedResults);
-    localStorage.setItem("madarsa_records", JSON.stringify(updatedResults));
-    localStorage.setItem("nu_results", JSON.stringify(updatedResults));
-    localStorage.setItem("nu_results_lastModified", nowTs);
-    if (isLoggedIn) {
-      syncToFirebase('schoolData', 'results', updatedResults);
-    }
-
-    // Webhook Sync to Google Sheets / Excel
-    const whList = schoolConfig.googleSheetsWebhooks || [];
-    const specific = whList.find(w => w.year === newResultRecord.session || w.year === String(newResultRecord.passingYear));
-    const webhookUrl = specific?.url || schoolConfig.googleSheetsWebhookUrl || "https://script.google.com/macros/s/AKfycbyzUVQfHEceaWb4k5XMA3zQsY-MCZmeXjQDbzTJG4ElT2J83SzlLy1hQcM07Dt_cwbncQ/exec";
-    
-    // 1. Sync through server proxy to bypass CORS and guarantee delivery to Google Sheets
     try {
-      fetch('/api/sync-to-sheet', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(newResultRecord)
-      }).catch(err => console.warn("Server sheet sync error", err));
-    } catch(e) {}
+      const safeRoll = String(adminRollno ?? '').trim();
+      const safeSname = String(adminSname ?? '').trim();
+      const safeFname = String(adminFname ?? '').trim();
+      const safeMname = String(adminMname ?? '').trim();
+      const safeAttendance = String(adminAttendance ?? '').trim();
+      const safeTeachingDays = String(adminTeachingDays ?? '').trim();
+      const safePresentDays = String(adminPresentDays ?? '').trim();
+      const safeAbsentDays = String(adminAbsentDays ?? '').trim();
+      const safeDob = String(adminDob ?? '').trim();
+      const safeAddress = String(adminAddress ?? '');
+      const safeExamType = String(adminExamType || 'Annual');
 
-    // 2. Direct browser sync with mode: 'no-cors' fallback
-    if (webhookUrl) {
+      if (!safeRoll || !safeSname) {
+        alert("Roll No and Student Name are required to save!");
+        return;
+      }
+
+      const subsList = getClassSubjects(adminSclass, undefined, schoolConfig?.classSubjects);
+      const numSubs = subsList.length;
+      const totalObtained = getAdminTotalMarks();
+      const percentage = numSubs > 0 ? (totalObtained / numSubs) : 0;
+      const isPassed = percentage >= 23;
+      const computedDivision = String(adminDivision || "");
+
+      let parsedPassingYear = 2026;
+      if (adminSession && String(adminSession).includes("-")) {
+        const parts = String(adminSession).split("-");
+        const secondPart = parseInt(parts[1], 10);
+        if (!isNaN(secondPart)) {
+          parsedPassingYear = secondPart;
+        }
+      }
+
+      const cleanedMarks: Record<string, number> = {};
+      subsList.forEach(sub => {
+        const val = adminMarks[sub] !== undefined ? adminMarks[sub] : 75;
+        cleanedMarks[sub] = Number(val) || 0;
+      });
+
+      const newResultRecord: Result = {
+        id: editingRecordId || ("r_" + Date.now() + "_" + Math.random().toString(36).substr(2, 5)),
+        rollNo: safeRoll,
+        className: adminSclass,
+        passingYear: parsedPassingYear,
+        studentName: safeSname,
+        fatherName: safeFname,
+        motherName: safeMname,
+        photoUrl: adminPhoto || "https://images.unsplash.com/photo-1539571696357-5a69c17a67c6?auto=format&fit=crop&q=80&w=200", 
+        session: adminSession,
+        marks: cleanedMarks,
+        totalMarks: numSubs * 100,
+        percentage: percentage,
+        isPassed: isPassed,
+        address: safeAddress,
+        regNo: String(adminRegNo || ''),
+        udise: String(adminUdise || ''),
+        division: computedDivision,
+        attendance: safePresentDays && safeTeachingDays ? `${safePresentDays}/${safeTeachingDays} Din` : safeAttendance,
+        teachingDays: safeTeachingDays,
+        presentDays: safePresentDays,
+        absentDays: safeAbsentDays,
+        examType: safeExamType,
+        dateOfBirth: safeDob
+      };
+
+      // Filter old matching record: match by editingRecordId IF set, OR by (rollNo + className + session + examType)
+      const updatedResults = (results || []).filter(Boolean).filter(r => {
+        if (editingRecordId && r.id && r.id === editingRecordId) {
+          return false;
+        }
+        const matchRoll = String(r.rollNo ?? '').trim() === safeRoll;
+        const matchClass = normalizeClassName(r.className) === normalizeClassName(adminSclass);
+        const matchSession = normalizeSession(r.session) === normalizeSession(adminSession);
+        const matchExam = (r.examType || 'Annual').toLowerCase() === safeExamType.toLowerCase();
+        return !(matchRoll && matchClass && matchSession && matchExam);
+      });
+      updatedResults.push(newResultRecord);
+
+      // Sort by total obtained score across active subjects descending to determine ranks
+      updatedResults.sort((a, b) => {
+        const totalA = calculateResultTotal(a.marks, getClassSubjects(a.className, a.marks, schoolConfig?.classSubjects));
+        const totalB = calculateResultTotal(b.marks, getClassSubjects(b.className, b.marks, schoolConfig?.classSubjects));
+        return totalB - totalA;
+      });
+
+      const nowTs = Date.now().toString();
+      setResults(updatedResults);
+      saveResultsToLocalStorage(updatedResults, nowTs);
+      if (isLoggedIn) {
+        syncToFirebase('schoolData', 'results', updatedResults);
+      }
+
+      // Webhook Sync to Google Sheets / Excel
+      const whList = schoolConfig?.googleSheetsWebhooks || [];
+      const specific = whList.find(w => w.year === newResultRecord.session || w.year === String(newResultRecord.passingYear));
+      const webhookUrl = specific?.url || schoolConfig?.googleSheetsWebhookUrl || "https://script.google.com/macros/s/AKfycbyzUVQfHEceaWb4k5XMA3zQsY-MCZmeXjQDbzTJG4ElT2J83SzlLy1hQcM07Dt_cwbncQ/exec";
+      
+      // 1. Sync through server proxy to bypass CORS and guarantee delivery to Google Sheets
       try {
-        fetch(webhookUrl, {
+        fetch('/api/sync-to-sheet', {
           method: 'POST',
-          mode: 'no-cors',
-          headers: {
-            'Content-Type': 'text/plain;charset=utf-8',
-          },
+          headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(newResultRecord)
-        }).catch(err => console.warn("Direct webhook failed", err));
+        }).catch(err => console.warn("Server sheet sync error", err));
       } catch(e) {}
-    }
 
-    // Upsert Student profile matching by rollNo, className, and session
-    const studentIdx = students.findIndex(s => 
-      s.rollNo.toString().trim() === adminRollno.toString().trim() && 
-      normalizeClassName(s.className) === normalizeClassName(adminSclass) &&
-      normalizeSession(s.session) === normalizeSession(adminSession)
-    );
-    let updatedStudents: Student[];
-    if (studentIdx === -1) {
-      const newStudentProfile: Student = {
-        id: "s_" + Date.now() + "_" + Math.random().toString(36).substr(2, 5),
-        rollNo: adminRollno.trim(),
-        name: adminSname.trim(),
-        fatherName: adminFname.trim(),
-        motherName: adminMname.trim(),
-        address: adminAddress,
-        className: adminSclass,
-        session: adminSession,
-        photoUrl: adminPhoto || "https://images.unsplash.com/photo-1539571696357-5a69c17a67c6?auto=format&fit=crop&q=80&w=200",
-        dateOfBirth: adminDob,
-        contactNo: ""
-      };
-      updatedStudents = [...students, newStudentProfile];
-    } else {
-      updatedStudents = [...students];
-      updatedStudents[studentIdx] = {
-        ...updatedStudents[studentIdx],
-        name: adminSname.trim(),
-        fatherName: adminFname.trim(),
-        motherName: adminMname.trim(),
-        address: adminAddress,
-        className: adminSclass,
-        session: adminSession,
-        photoUrl: adminPhoto || updatedStudents[studentIdx].photoUrl,
-        dateOfBirth: adminDob
-      };
-    }
-    setStudents(updatedStudents);
-    localStorage.setItem("nu_students", JSON.stringify(updatedStudents));
-    localStorage.setItem("nu_students_lastModified", nowTs);
-    if (isLoggedIn) {
-      syncToFirebase('schoolData', 'students', updatedStudents);
-    }
+      // 2. Direct browser sync with mode: 'no-cors' fallback
+      if (webhookUrl) {
+        try {
+          fetch(webhookUrl, {
+            method: 'POST',
+            mode: 'no-cors',
+            headers: {
+              'Content-Type': 'text/plain;charset=utf-8',
+            },
+            body: JSON.stringify(newResultRecord)
+          }).catch(err => console.warn("Direct webhook failed", err));
+        } catch(e) {}
+      }
 
-    setEditingRecordId(newResultRecord.id);
-    setAdminMarks(cleanedMarks);
-    alert(`✓ रोल नंबर ${adminRollno} (${adminSname}) के किताबों के नंबर सुरक्षित हो गए हैं और एक्सेल शीट (Google Sheets) में सेव हो गए हैं!`);
+      // Upsert Student profile matching by rollNo, className, and session
+      const cleanStudents = (students || []).filter(Boolean);
+      const studentIdx = cleanStudents.findIndex(s => 
+        String(s.rollNo ?? '').trim() === safeRoll && 
+        normalizeClassName(s.className) === normalizeClassName(adminSclass) &&
+        normalizeSession(s.session) === normalizeSession(adminSession)
+      );
+      let updatedStudents: Student[];
+      if (studentIdx === -1) {
+        const newStudentProfile: Student = {
+          id: "s_" + Date.now() + "_" + Math.random().toString(36).substr(2, 5),
+          rollNo: safeRoll,
+          name: safeSname,
+          fatherName: safeFname,
+          motherName: safeMname,
+          address: safeAddress,
+          className: adminSclass,
+          session: adminSession,
+          photoUrl: adminPhoto || "https://images.unsplash.com/photo-1539571696357-5a69c17a67c6?auto=format&fit=crop&q=80&w=200",
+          dateOfBirth: safeDob,
+          contactNo: ""
+        };
+        updatedStudents = [...cleanStudents, newStudentProfile];
+      } else {
+        updatedStudents = [...cleanStudents];
+        updatedStudents[studentIdx] = {
+          ...updatedStudents[studentIdx],
+          name: safeSname,
+          fatherName: safeFname,
+          motherName: safeMname,
+          address: safeAddress,
+          className: adminSclass,
+          session: adminSession,
+          photoUrl: adminPhoto || updatedStudents[studentIdx].photoUrl,
+          dateOfBirth: safeDob
+        };
+      }
+      setStudents(updatedStudents);
+      setStoredData("nu_students", updatedStudents);
+      safeLocalStorageSet("nu_students_lastModified", nowTs);
+      if (isLoggedIn) {
+        syncToFirebase('schoolData', 'students', updatedStudents);
+      }
+
+      setEditingRecordId(newResultRecord.id);
+      setAdminMarks(cleanedMarks);
+      alert(`✓ रोल नंबर ${safeRoll} (${safeSname}) के किताबों के नंबर सुरक्षित हो गए हैं और एक्सेल शीट (Google Sheets) में सेव हो गए हैं!`);
+    } catch (err: any) {
+      console.error("Error saving result record:", err);
+      alert(`सेव करते समय त्रुटि आई: ${err?.message || "कृपया दोबारा कोशिश करें"}`);
+    }
   };
 
   const handleSaveAs = () => {
@@ -1597,57 +1611,47 @@ export default function PrincipalDashboard({
   };
 
   const handleEditRecord = (targetRecord: Result) => {
-    const match = results.find(r => 
+    const targetRoll = String(targetRecord.rollNo ?? '').trim();
+    const match = results.filter(Boolean).find(r => 
       (targetRecord.id && r.id && r.id === targetRecord.id) ||
-      (r.rollNo.toString().trim() === targetRecord.rollNo.toString().trim() &&
+      (String(r.rollNo ?? '').trim() === targetRoll &&
        normalizeClassName(r.className) === normalizeClassName(targetRecord.className) &&
        normalizeSession(r.session) === normalizeSession(targetRecord.session) &&
        (r.examType || "Annual").toLowerCase() === (targetRecord.examType || "Annual").toLowerCase())
     ) || targetRecord;
 
-    setEditingRecordId(match.id || `r_${match.rollNo}_${match.className}_${match.session}`);
+    const matchRoll = String(match.rollNo ?? '').trim();
+    setEditingRecordId(match.id || `r_${matchRoll}_${match.className}_${match.session}`);
     const normClass = normalizeClassName(match.className);
-    setAdminRegNo(match.regNo || "G- 59313");
-    setAdminUdise(match.udise || "4053");
-    setAdminRollno(match.rollNo);
-    setAdminSname(match.studentName);
-    setAdminFname(match.fatherName);
-    setAdminMname(match.motherName || "");
-    const studentMatch = students.find(s => 
-      s.rollNo.toString().trim() === match.rollNo.toString().trim() &&
+    setAdminRegNo(String(match.regNo || "G- 59313"));
+    setAdminUdise(String(match.udise || "4053"));
+    setAdminRollno(matchRoll);
+    setAdminSname(String(match.studentName || ""));
+    setAdminFname(String(match.fatherName || ""));
+    setAdminMname(String(match.motherName || ""));
+    const studentMatch = students.filter(Boolean).find(s => 
+      String(s.rollNo ?? '').trim() === matchRoll &&
       normalizeClassName(s.className) === normClass &&
       normalizeSession(s.session) === normalizeSession(match.session)
-    ) || students.find(s => 
-      s.rollNo.toString().trim() === match.rollNo.toString().trim() &&
+    ) || students.filter(Boolean).find(s => 
+      String(s.rollNo ?? '').trim() === matchRoll &&
       normalizeClassName(s.className) === normClass
     );
-    setAdminDob(match.dateOfBirth || studentMatch?.dateOfBirth || "");
+    setAdminDob(String(match.dateOfBirth || studentMatch?.dateOfBirth || ""));
     setAdminSclass(normClass);
-    setAdminAddress(match.address || "VILLAGE & POST KARMA KHAN, DISTRICT SANT KABIR NAGAR, UTTAR PRADESH");
-    setAdminDivision(match.division || "");
-    setAdminAttendance(match.attendance || "");
+    setAdminAddress(String(match.address || "VILLAGE & POST KARMA KHAN, DISTRICT SANT KABIR NAGAR, UTTAR PRADESH"));
+    setAdminDivision(String(match.division || ""));
+    setAdminAttendance(String(match.attendance || ""));
     setAdminTeachingDays(match.teachingDays ? String(match.teachingDays) : (match.attendance?.includes("/") ? match.attendance.split("/")[1]?.replace(/[^\d]/g, "") : "220"));
     setAdminPresentDays(match.presentDays ? String(match.presentDays) : (match.attendance?.includes("/") ? match.attendance.split("/")[0]?.replace(/[^\d]/g, "") : "205"));
     setAdminAbsentDays(match.absentDays ? String(match.absentDays) : "15");
     const rawSess = match.session || getCurrentSession();
     setAdminSession(normalizeSession(rawSess));
     setAdminExamType(match.examType || "Annual");
-    setAdminPhoto(match.photoUrl || "");
+    setAdminPhoto(match.photoUrl || studentMatch?.photoUrl || "");
     const newMarks: { [sub: string]: number } = {};
-    getClassSubjects(normClass).forEach((sub, i) => {
-      let val = 75;
-      if (match.marks && match.marks[sub] !== undefined) {
-        val = Number(match.marks[sub]);
-      } else if (sub.toLowerCase() === "ginti" && match.marks && match.marks["Math"] !== undefined) {
-        val = Number(match.marks["Math"]);
-      } else if (match.marks) {
-        const keys = Object.keys(match.marks);
-        const values = Object.values(match.marks);
-        const keyMatch = keys.find(k => k.toLowerCase().includes(sub.toLowerCase()) || sub.toLowerCase().includes(k.toLowerCase()));
-        if (keyMatch !== undefined) val = Number(match.marks[keyMatch]);
-        else if (i < values.length) val = Number(values[i]);
-      }
-      newMarks[sub] = val;
+    getClassSubjects(normClass, undefined, schoolConfig?.classSubjects).forEach((sub, i) => {
+      newMarks[sub] = getActiveSubjectMark(match.marks, sub, i);
     });
     setAdminMarks(newMarks);
 
@@ -1672,7 +1676,7 @@ export default function PrincipalDashboard({
     setAdminPresentDays("205");
     setAdminAbsentDays("15");
     setAdminPhoto("");
-    const subjects = getClassSubjects(adminSclass);
+    const subjects = getClassSubjects(adminSclass, undefined, schoolConfig?.classSubjects);
     const resetMarks: { [sub: string]: number } = {};
     subjects.forEach(sub => { resetMarks[sub] = 75; });
     setAdminMarks(resetMarks);
@@ -1681,17 +1685,15 @@ export default function PrincipalDashboard({
   const handleDeleteRecord = (targetRecord: Result) => {
     if (confirm(`Do you really want to delete Roll No: ${targetRecord.rollNo} (${targetRecord.studentName}) - Class: ${targetRecord.className}?`)) {
       setResults(prev => {
-        const filtered = prev.filter(r => {
+        const filtered = prev.filter(Boolean).filter(r => {
           if (targetRecord.id && r.id && r.id === targetRecord.id) return false;
-          const matchRoll = r.rollNo.toString().trim() === targetRecord.rollNo.toString().trim();
+          const matchRoll = String(r.rollNo ?? '').trim() === String(targetRecord.rollNo ?? '').trim();
           const matchClass = normalizeClassName(r.className) === normalizeClassName(targetRecord.className);
           const matchSession = normalizeSession(r.session) === normalizeSession(targetRecord.session);
           const matchExam = (r.examType || "Annual").toLowerCase() === (targetRecord.examType || "Annual").toLowerCase();
           return !(matchRoll && matchClass && matchSession && matchExam);
         });
-        localStorage.setItem("madarsa_records", JSON.stringify(filtered));
-        localStorage.setItem("nu_results", JSON.stringify(filtered));
-        localStorage.setItem("nu_results_lastModified", Date.now().toString());
+        saveResultsToLocalStorage(filtered);
         if (isLoggedIn) {
           syncToFirebase("schoolData", "results", filtered);
         }
@@ -2737,21 +2739,23 @@ export default function PrincipalDashboard({
                       className="flex-1 sm:w-72 bg-white dark:bg-slate-900 border-2 border-[#1e5631] rounded-xl px-3 py-2 text-sm font-bold text-slate-900 dark:text-white shadow-sm focus:outline-none focus:ring-2 focus:ring-emerald-500"
                     >
                       <option value="">-- छात्र चुनें (Select Student) --</option>
-                      {students
+                      {(students || [])
+                        .filter(Boolean)
                         .filter(s => 
                           normalizeClassName(s.className) === normalizeClassName(adminSclass) &&
                           normalizeSession(s.session) === normalizeSession(adminSession)
                         )
                         .map(s => {
-                          const hasSavedResult = results.some(r => 
-                            r.rollNo.toString().trim() === s.rollNo.toString().trim() &&
+                          const sRoll = String(s.rollNo ?? '').trim();
+                          const hasSavedResult = (results || []).filter(Boolean).some(r => 
+                            String(r.rollNo ?? '').trim() === sRoll &&
                             normalizeClassName(r.className) === normalizeClassName(adminSclass) &&
                             normalizeSession(r.session) === normalizeSession(adminSession) &&
                             (r.examType || "Annual").toLowerCase() === adminExamType.toLowerCase()
                           );
                           return (
-                            <option key={s.id || s.rollNo} value={s.rollNo}>
-                              Roll: {s.rollNo} - {s.name} {hasSavedResult ? "✓ (Marks Saved)" : "⏳ (No Marks Yet)"}
+                            <option key={s.id || sRoll} value={sRoll}>
+                              Roll: {sRoll} - {s.name} {hasSavedResult ? "✓ (Marks Saved)" : "⏳ (No Marks Yet)"}
                             </option>
                           );
                         })}
@@ -3946,7 +3950,8 @@ export default function PrincipalDashboard({
                             checked={
                               results.length > 0 &&
                               (() => {
-                                const filteredResults = results
+                                const filteredResults = (results || [])
+                                  .filter(Boolean)
                                   .filter(r => {
                                     const matchesExam = (r.examType || 'Annual').toLowerCase() === selectedExamTypeTab.toLowerCase();
                                     const matchesYear = normalizeSession(r.session) === normalizeSession(savedRecordsYearFilter);
@@ -3956,11 +3961,12 @@ export default function PrincipalDashboard({
                                       String(r.rollNo || '').toLowerCase().includes(resultSearch.toLowerCase());
                                     return matchesExam && matchesYear && matchesClass && matchesSearch;
                                   });
-                                return filteredResults.length > 0 && filteredResults.every(r => selectedRolls.includes(r.rollNo.toString().trim()));
+                                return filteredResults.length > 0 && filteredResults.every(r => selectedRolls.includes(String(r.rollNo ?? '').trim()));
                               })()
                             }
                             onChange={(e) => {
-                              const filteredResults = results
+                              const filteredResults = (results || [])
+                                .filter(Boolean)
                                 .filter(r => {
                                   const matchesExam = (r.examType || 'Annual').toLowerCase() === selectedExamTypeTab.toLowerCase();
                                   const matchesYear = normalizeSession(r.session) === normalizeSession(savedRecordsYearFilter);
@@ -3970,7 +3976,7 @@ export default function PrincipalDashboard({
                                     String(r.rollNo || '').toLowerCase().includes(resultSearch.toLowerCase());
                                   return matchesExam && matchesYear && matchesClass && matchesSearch;
                                 });
-                              const filteredRolls = filteredResults.map(r => r.rollNo.toString().trim());
+                              const filteredRolls = filteredResults.map(r => String(r.rollNo ?? '').trim());
 
                               if (e.target.checked) {
                                 setSelectedRolls(prev => Array.from(new Set([...prev, ...filteredRolls])));
@@ -3991,7 +3997,8 @@ export default function PrincipalDashboard({
                     </thead>
                     <tbody className="divide-y divide-slate-150 dark:divide-slate-750">
                       {(() => {
-                        const filteredResults = results
+                        const filteredResults = (results || [])
+                          .filter(Boolean)
                           .filter(r => {
                             const matchesExam = (r.examType || 'Annual').toLowerCase() === selectedExamTypeTab.toLowerCase();
                             const matchesYear = normalizeSession(r.session) === normalizeSession(savedRecordsYearFilter);
@@ -4007,20 +4014,21 @@ export default function PrincipalDashboard({
                             if (weightA !== weightB) {
                               return weightA - weightB;
                             }
-                            const totalA = calculateResultTotal(a.marks, getClassSubjects(a.className, a.marks, schoolConfig.classSubjects));
-                            const totalB = calculateResultTotal(b.marks, getClassSubjects(b.className, b.marks, schoolConfig.classSubjects));
+                            const totalA = calculateResultTotal(a.marks, getClassSubjects(a.className, a.marks, schoolConfig?.classSubjects));
+                            const totalB = calculateResultTotal(b.marks, getClassSubjects(b.className, b.marks, schoolConfig?.classSubjects));
                             return totalB - totalA;
                           });
 
                         return filteredResults.map((r, rIdx) => {
-                          const activeSubs = getClassSubjects(r.className, r.marks, schoolConfig.classSubjects);
+                          const rRoll = String(r.rollNo ?? '').trim();
+                          const activeSubs = getClassSubjects(r.className, r.marks, schoolConfig?.classSubjects);
                           const total = calculateResultTotal(r.marks, activeSubs);
                           const numSubs = activeSubs.length;
                           const maxScore = numSubs * 100;
-                          const isChecked = selectedRolls.includes(r.rollNo.toString().trim());
+                          const isChecked = selectedRolls.includes(rRoll);
 
                           // Calculate proper academic class rank dynamically across active subjects
-                          const classResults = results.filter(item => 
+                          const classResults = (results || []).filter(Boolean).filter(item => 
                             item.className === r.className &&
                             (item.examType || 'Annual').toLowerCase() === selectedExamTypeTab.toLowerCase() &&
                             normalizeSession(item.session) === normalizeSession(savedRecordsYearFilter)
@@ -4030,7 +4038,7 @@ export default function PrincipalDashboard({
                             const totB = calculateResultTotal(b.marks, activeSubs);
                             return totB - totA;
                           });
-                          const classRankIndex = sortedClassResults.findIndex(item => item.rollNo === r.rollNo);
+                          const classRankIndex = sortedClassResults.findIndex(item => String(item.rollNo ?? '').trim() === rRoll);
                           const classRank = classRankIndex !== -1 ? classRankIndex + 1 : 1;
 
                           return (
@@ -4041,9 +4049,9 @@ export default function PrincipalDashboard({
                                   checked={isChecked}
                                   onChange={() => {
                                     if (isChecked) {
-                                      setSelectedRolls(prev => prev.filter(roll => roll !== r.rollNo.toString().trim()));
+                                      setSelectedRolls(prev => prev.filter(roll => roll !== rRoll));
                                     } else {
-                                      setSelectedRolls(prev => [...prev, r.rollNo.toString().trim()]);
+                                      setSelectedRolls(prev => [...prev, rRoll]);
                                     }
                                   }}
                                 />

@@ -341,10 +341,101 @@ export const getStoredData = <T>(key: string, defaultValue: T): T => {
   }
 };
 
+export const safeLocalStorageSet = (key: string, value: string): boolean => {
+  if (typeof window === 'undefined') return false;
+  try {
+    window.localStorage.setItem(key, value);
+    return true;
+  } catch (error) {
+    // If quota is exceeded, free the duplicate legacy key first and retry once
+    try {
+      if (key !== 'madarsa_records') {
+        window.localStorage.removeItem('madarsa_records');
+      }
+      window.localStorage.setItem(key, value);
+      return true;
+    } catch (retryError) {
+      console.warn(`Storage quota reached for key "${key}". Skipping extra cache write.`, retryError);
+      return false;
+    }
+  }
+};
+
+export const saveResultsToLocalStorage = (resultsData: Result[], timestamp?: string): void => {
+  if (typeof window === 'undefined') return;
+  const ts = timestamp || Date.now().toString();
+  const fullJson = JSON.stringify(resultsData);
+
+  // Save primary key first
+  let savedPrimary = safeLocalStorageSet('nu_results', fullJson);
+
+  // If browser localStorage 5MB quota is exceeded (usually due to large base64 student photos),
+  // save results WITHOUT inline base64 data URLs so ALL marks and records are guaranteed to persist!
+  if (!savedPrimary) {
+    try {
+      window.localStorage.removeItem('madarsa_records');
+      const compactResults = resultsData.map(r => {
+        if (r && typeof r.photoUrl === 'string' && r.photoUrl.startsWith('data:image')) {
+          return { ...r, photoUrl: '' };
+        }
+        return r;
+      });
+      savedPrimary = safeLocalStorageSet('nu_results', JSON.stringify(compactResults));
+    } catch (e) {
+      console.warn('Could not write compact nu_results:', e);
+    }
+  } else {
+    // Only write legacy duplicate key if it fits comfortably without risking quota errors
+    try {
+      if (fullJson.length < 1200000) {
+        window.localStorage.setItem('madarsa_records', fullJson);
+      } else {
+        window.localStorage.removeItem('madarsa_records');
+      }
+    } catch (e) {
+      try {
+        window.localStorage.removeItem('madarsa_records');
+      } catch (_) {}
+    }
+  }
+
+  safeLocalStorageSet('nu_results_lastModified', ts);
+};
+
+export const safeParseMarks = (rawMarks: any): Record<string, number> => {
+  if (!rawMarks) return {};
+  if (typeof rawMarks === 'string') {
+    try {
+      const parsed = JSON.parse(rawMarks);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed;
+      }
+    } catch (e) {
+      return {};
+    }
+    return {};
+  }
+  if (typeof rawMarks === 'object' && !Array.isArray(rawMarks)) {
+    return rawMarks;
+  }
+  return {};
+};
+
 export const setStoredData = <T>(key: string, value: T): void => {
   if (typeof window === 'undefined') return;
   try {
-    window.localStorage.setItem(key, JSON.stringify(value));
+    const serialized = JSON.stringify(value);
+    const ok = safeLocalStorageSet(key, serialized);
+    if (!ok && Array.isArray(value) && (key === 'nu_results' || key === 'nu_students')) {
+      // Fallback: strip large inline base64 photos so records & marks still persist locally
+      const compact = value.map((item: any) => {
+        if (item && typeof item.photoUrl === 'string' && item.photoUrl.startsWith('data:image')) {
+          return { ...item, photoUrl: '' };
+        }
+        return item;
+      });
+      safeLocalStorageSet(key, JSON.stringify(compact));
+    }
   } catch (error) {
     console.error(`Error setting localStorage key "${key}":`, error);
   }
@@ -596,23 +687,25 @@ export const getClassSubjects = (
 };
 
 export const getActiveSubjectMark = (marks: Record<string, any> | undefined, subject: string, index: number): number => {
-  const marksData = marks || {};
-  if (marksData[subject] !== undefined && marksData[subject] !== "") {
-    return Number(marksData[subject]) || 0;
+  const marksData = safeParseMarks(marks);
+  const subStr = String(subject ?? '');
+  if (!subStr) return 0;
+  if (marksData[subStr] !== undefined && (marksData[subStr] as any) !== "") {
+    return Number(marksData[subStr]) || 0;
   }
-  const subLower = subject.trim().toLowerCase();
+  const subLower = subStr.trim().toLowerCase();
   if (subLower === "ginti" && marksData["Math"] !== undefined) {
     return Number(marksData["Math"]) || 0;
   }
   const keys = Object.keys(marksData);
   // Exact trimmed case-insensitive match first (handles "Abr-e-Rahmat" vs "Abr-E-Rehmat")
-  const exactKey = keys.find(k => k.trim().toLowerCase() === subLower);
+  const exactKey = keys.find(k => String(k).trim().toLowerCase() === subLower);
   if (exactKey !== undefined) {
     return Number(marksData[exactKey]) || 0;
   }
   // Fuzzy substring match (e.g. "Quranic Tajweed" -> "Quran", "Abr-e-Rahmat" -> "Abr-E-Rehmat")
   const fuzzyKey = keys.find(k => {
-    const kl = k.trim().toLowerCase();
+    const kl = String(k).trim().toLowerCase();
     if (subLower.includes('abr') && kl.includes('abr')) return true;
     return kl.includes(subLower) || subLower.includes(kl);
   });
@@ -628,6 +721,7 @@ export const getActiveSubjectMark = (marks: Record<string, any> | undefined, sub
 };
 
 export const calculateResultTotal = (marks: Record<string, any> | undefined, subjects: string[]): number => {
+  if (!Array.isArray(subjects)) return 0;
   return subjects.reduce((sum, sub, idx) => sum + getActiveSubjectMark(marks, sub, idx), 0);
 };
 

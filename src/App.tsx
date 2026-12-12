@@ -16,7 +16,10 @@ import {
   syncDefaultSubjects,
   normalizeSession,
   readStoredClassSubjects,
-  writeStoredClassSubjects
+  writeStoredClassSubjects,
+  safeLocalStorageSet,
+  saveResultsToLocalStorage,
+  safeParseMarks
 } from './data';
 import { ArrowUp, MessageSquare, ShieldCheck, HelpCircle } from 'lucide-react';
 import { syncToFirebase, subscribeToFirebase } from './lib/firebaseUtils';
@@ -89,13 +92,16 @@ export default function App() {
     }
     const storedStudents = getStoredData<Student[]>('nu_students', INITIAL_STUDENTS);
     return loaded.filter(Boolean).map(r => {
-      const matchingStudent = storedStudents.find(s => String(s.rollNo).trim() === String(r.rollNo).trim());
+      const matchingStudent = storedStudents.find(s => s && String(s.rollNo ?? '').trim() === String(r.rollNo ?? '').trim());
       const existingDob = (r.dateOfBirth && r.dateOfBirth !== "12-04-2011") ? r.dateOfBirth : undefined;
       const dob = existingDob || (matchingStudent?.dateOfBirth && matchingStudent.dateOfBirth !== "12-04-2011" ? matchingStudent.dateOfBirth : "") || r.dateOfBirth || "";
       return {
         ...r,
-        rollNo: String(r.rollNo || ''),
+        rollNo: String(r.rollNo ?? ''),
         studentName: String(r.studentName || (r as any).name || ''),
+        fatherName: String(r.fatherName || matchingStudent?.fatherName || ''),
+        motherName: String(r.motherName || matchingStudent?.motherName || ''),
+        photoUrl: r.photoUrl || matchingStudent?.photoUrl || '',
         examType: r.examType || 'Annual',
         dateOfBirth: dob,
         attendance: r.attendance !== undefined ? String(r.attendance) : '',
@@ -103,7 +109,7 @@ export default function App() {
         presentDays: r.presentDays !== undefined ? String(r.presentDays) : '',
         absentDays: r.absentDays !== undefined ? String(r.absentDays) : '',
         className: normalizeClassName(r.className) as ClassName,
-        marks: typeof r.marks === 'string' ? JSON.parse(r.marks || '{}') : (r.marks || {})
+        marks: safeParseMarks(r.marks)
       };
     });
   });
@@ -224,8 +230,7 @@ export default function App() {
             }
           });
           if (updatedResults) {
-            localStorage.setItem('madarsa_records', JSON.stringify(parsedR));
-            localStorage.setItem('nu_results', JSON.stringify(parsedR));
+            saveResultsToLocalStorage(parsedR);
             setResults(parsedR);
           }
         }
@@ -288,7 +293,7 @@ export default function App() {
         }
         lastFirebaseData.current['config'] = JSON.stringify(data);
         setSchoolConfig(data);
-        localStorage.setItem('nu_config', JSON.stringify(data));
+        safeLocalStorageSet('nu_config', JSON.stringify(data));
       }
       if (!fromCache) configLoaded = true;
       checkHideLoading();
@@ -331,7 +336,7 @@ export default function App() {
         const mergedStudents = Array.from(studentMap.values());
         lastFirebaseData.current['students'] = JSON.stringify(mergedStudents);
         setStudents(mergedStudents);
-        localStorage.setItem('nu_students', JSON.stringify(mergedStudents));
+        setStoredData('nu_students', mergedStudents);
       }
       if (!fromCache) studentsLoaded = true;
       checkHideLoading();
@@ -340,7 +345,7 @@ export default function App() {
       if (data && Array.isArray(data) && dataChanged) {
         const localMod = parseInt(localStorage.getItem('nu_results_lastModified') || '0', 10);
         const remoteMod = Number(lastMod) || 0;
-        const localResultsRaw = localStorage.getItem('madarsa_records') || localStorage.getItem('nu_results');
+        const localResultsRaw = localStorage.getItem('nu_results') || localStorage.getItem('madarsa_records');
         let localResults: any[] = [];
         try { if (localResultsRaw) localResults = JSON.parse(localResultsRaw); } catch(e) {}
         // Never overwrite newer local user modifications with older remote snapshot
@@ -349,25 +354,24 @@ export default function App() {
         }
         const resultMap = new Map<string, Result>();
         data.filter(Boolean).forEach((r: any) => {
-          const k = `${String(r.rollNo).trim()}_${normalizeClassName(r.className)}_${normalizeSession(r.session)}_${(r.examType || 'Annual').toLowerCase()}`;
+          const k = `${String(r.rollNo ?? '').trim()}_${normalizeClassName(r.className)}_${normalizeSession(r.session)}_${(r.examType || 'Annual').toLowerCase()}`;
           resultMap.set(k, {
             ...r,
-            rollNo: String(r.rollNo || ''),
+            rollNo: String(r.rollNo ?? ''),
             studentName: String(r.studentName || ''),
             className: normalizeClassName(r.className) as ClassName,
-            marks: typeof r.marks === 'string' ? JSON.parse(r.marks || '{}') : (r.marks || {})
+            marks: safeParseMarks(r.marks)
           });
         });
         // Always protect local records - user entered marks must NEVER be reverted by remote
-        localResults.forEach((lr: any) => {
-          const k = `${String(lr.rollNo).trim()}_${normalizeClassName(lr.className)}_${normalizeSession(lr.session)}_${(lr.examType || 'Annual').toLowerCase()}`;
+        localResults.filter(Boolean).forEach((lr: any) => {
+          const k = `${String(lr.rollNo ?? '').trim()}_${normalizeClassName(lr.className)}_${normalizeSession(lr.session)}_${(lr.examType || 'Annual').toLowerCase()}`;
           resultMap.set(k, lr);
         });
         const merged = Array.from(resultMap.values());
         lastFirebaseData.current['results'] = JSON.stringify(merged);
         setResults(merged);
-        localStorage.setItem('nu_results', JSON.stringify(merged));
-        localStorage.setItem('madarsa_records', JSON.stringify(merged));
+        saveResultsToLocalStorage(merged);
       }
       if (!fromCache) resultsLoaded = true;
       checkHideLoading();
@@ -442,7 +446,7 @@ export default function App() {
                  className: normalizeClassName(r.className),
                  session: r.session || (webhook.year !== 'Default' ? webhook.year : undefined),
                  dateOfBirth: r.dateOfBirth || r.dob || r["D.O.B"] || r["DOB"] || r["Date of Birth"] || "",
-                 marks: typeof r.marks === 'string' ? JSON.parse(r.marks || '{}') : (r.marks || {})
+                 marks: safeParseMarks(r.marks)
                }));
             }
             return [];
@@ -482,27 +486,35 @@ export default function App() {
   }, [schoolConfig?.googleSheetsWebhookUrl, JSON.stringify(schoolConfig?.googleSheetsWebhooks), isLoggedIn]);
 
   const handleSync = useCallback((key: string, data: any, extraStorage?: string) => {
-    setStoredData(`nu_${key}`, data);
-    if (extraStorage) {
-      localStorage.setItem(extraStorage, JSON.stringify(data));
-    }
-    
-    const dataStr = JSON.stringify(data);
-    
-    if (initialRenderFlags.current[key]) {
-      initialRenderFlags.current[key] = false;
-      lastFirebaseData.current[key] = dataStr;
-      return;
-    }
-    
-    if (dataStr === lastFirebaseData.current[key]) {
-      return;
-    }
-    
-    localStorage.setItem(`nu_${key}_lastModified`, Date.now().toString());
-    if (isLoggedIn) {
-      const timer = setTimeout(() => syncToFirebase('schoolData', key, data), 2000);
-      return () => clearTimeout(timer);
+    try {
+      if (key === 'results' && Array.isArray(data)) {
+        saveResultsToLocalStorage(data);
+      } else {
+        setStoredData(`nu_${key}`, data);
+        if (extraStorage) {
+          safeLocalStorageSet(extraStorage, JSON.stringify(data));
+        }
+      }
+
+      const dataStr = JSON.stringify(data);
+      
+      if (initialRenderFlags.current[key]) {
+        initialRenderFlags.current[key] = false;
+        lastFirebaseData.current[key] = dataStr;
+        return;
+      }
+      
+      if (dataStr === lastFirebaseData.current[key]) {
+        return;
+      }
+      
+      safeLocalStorageSet(`nu_${key}_lastModified`, Date.now().toString());
+      if (isLoggedIn) {
+        const timer = setTimeout(() => syncToFirebase('schoolData', key, data), 2000);
+        return () => clearTimeout(timer);
+      }
+    } catch (err) {
+      console.error(`Error in handleSync for ${key}:`, err);
     }
   }, [isLoggedIn]);
 

@@ -281,7 +281,7 @@ export default function ResultPortal({ results, config, students }: ResultPortal
     if (searchTriggered && rollNo) {
       const potentialMatches = results.filter(
         (r) =>
-          r.rollNo.toString().trim() === rollNo.trim() &&
+          r && String(r.rollNo ?? '').trim() === rollNo.trim() &&
           matchClasses(r.className, selectedClass) &&
           (r.examType || 'Annual').toLowerCase() === selectedExamType.toLowerCase()
       );
@@ -427,7 +427,7 @@ export default function ResultPortal({ results, config, students }: ResultPortal
     // Find all results matching Roll Number, Class Name, and Exam Type
     const potentialMatches = results.filter(
       (r) =>
-        r.rollNo.toString().trim() === rollNo.trim() &&
+        r && String(r.rollNo ?? '').trim() === rollNo.trim() &&
         matchClasses(r.className, selectedClass) &&
         (r.examType || 'Annual').toLowerCase() === selectedExamType.toLowerCase()
     );
@@ -1411,7 +1411,7 @@ export default function ResultPortal({ results, config, students }: ResultPortal
                     <span style={{ fontSize: '15px', fontWeight: 800 }}>D.O.B:</span> 
                     <input 
                       readOnly 
-                      value={foundResult.dateOfBirth || students?.find(s => s.rollNo.toString().trim() === foundResult.rollNo.toString().trim())?.dateOfBirth || ""} 
+                      value={foundResult.dateOfBirth || students?.find(s => s && String(s.rollNo ?? '').trim() === String(foundResult.rollNo ?? '').trim())?.dateOfBirth || ""} 
                       style={{ 
                         fontSize: '16px', 
                         fontWeight: 900, 
